@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prime-runner
+  labels:
+    app.kubernetes.io/name: prime-runner
+    app.kubernetes.io/part-of: selfhost
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prime-runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prime-runner
+        app.kubernetes.io/part-of: selfhost
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prime-runner
+          image: ghcr.io/bry-guy/prime-runner:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: PORT
+              value: "3160"
+            - name: PRIMES_DIR
+              value: /etc/prime-runner/primes
+            - name: WORKSPACED_URL
+              value: http://pi-workspaced.pi-workspaced.svc.cluster.local:3150
+            # Keep off until cutover from selfhost/platform/pi-agents CronJob.
+            - name: PRIME_RUNNER_SCHEDULES
+              value: "0"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: prime-runner-db
+                  key: DATABASE_URL
+            - name: DISCORD_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: prime-runner-discord
+                  key: bot-token
+                  optional: true
+            - name: DISCORD_OWNER_USER_ID
+              valueFrom:
+                secretKeyRef:
+                  name: prime-runner-discord
+                  key: owner-user-id
+                  optional: true
+            - name: PI_WEB_PUBLIC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: prime-runner-discord
+                  key: public-url
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 3160
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            requests:
+              cpu: 25m
+              memory: 96Mi
+            limits:
+              memory: 384Mi
+          volumeMounts:
+            - name: primes
+              mountPath: /etc/prime-runner/primes
+              readOnly: true
+      volumes:
+        - name: primes
+          configMap:
+            name: pi-primes
+            optional: true

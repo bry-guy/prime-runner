@@ -1,0 +1,186 @@
+// HTTP client for workspaced: prime-runner holds zero cluster, app, model, or GitHub credentials.
+// Every prime turn, role run, shell check, memory read, and consolidation step runs inside a
+// workspaced-managed OpenShell sandbox.
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+export function finalAssistantReply(records) {
+  if (!Array.isArray(records)) return "";
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i];
+    if (rec?.role === "assistant" && typeof rec.text === "string" && rec.text.trim()) return rec.text.trim();
+    if (rec?.role === "assistant" && Array.isArray(rec.content)) {
+      const text = rec.content.filter(c => c?.type === "text" && c.text).map(c => c.text).join("\n").trim();
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+export function createWorkspacedClient({
+  baseUrl,
+  token = "",
+  fetchImpl = globalThis.fetch,
+  readyTimeoutMs = 180_000,
+  turnPollMs = 2_000,
+  turnTimeoutMs = 20 * 60_000,
+} = {}) {
+  if (!baseUrl) throw new Error("WORKSPACED_URL is required");
+  const root = baseUrl.replace(/\/+$/, "");
+
+  async function req(method, p, body = undefined, { timeoutMs = 60_000 } = {}) {
+    const headers = { ...(token ? { authorization: `Bearer ${token}` } : {}) };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await fetchImpl(`${root}${p}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text }; }
+    return { status: res.status, body: json };
+  }
+
+  async function listWorkspaces() {
+    const res = await req("GET", "/v1/workspaces");
+    if (res.status >= 300) throw new Error(`workspaced list failed (${res.status}): ${res.body?.message || res.body?.error || ""}`);
+    return res.body?.workspaces || [];
+  }
+
+  async function listGrants() {
+    const res = await req("GET", "/v1/grants");
+    if (res.status >= 300) throw new Error(`workspaced grants failed (${res.status})`);
+    return res.body?.grants || [];
+  }
+
+  async function waitReady(name) {
+    const deadline = Date.now() + readyTimeoutMs;
+    for (;;) {
+      const res = await req("GET", `/v1/workspaces/${encodeURIComponent(name)}/api/health`, undefined, { timeoutMs: 15_000 }).catch(() => ({ status: 503, body: {} }));
+      if (res.status === 200) return;
+      if (res.body?.error === "workspace_failed") throw new Error(res.body.message || `workspace ${name} failed`);
+      if (Date.now() > deadline) throw new Error(`timed out waiting for workspace ${name} to become ready`);
+      await sleep(2_000);
+    }
+  }
+
+  async function ensureWorker({ project, grant, provider = "openshell" }) {
+    const list = await listWorkspaces();
+    const existing = list.find(w => w.repository === `project:${project}`);
+    if (existing) {
+      if ((existing.grant || "default") !== grant) throw new Error(`project ${project} runs under grant ${existing.grant}, expected ${grant}`);
+      if (provider && existing.provider !== provider) throw new Error(`project ${project} is not an ${provider} sandbox`);
+      await req("POST", `/v1/workspaces/${encodeURIComponent(existing.name)}/wake`);
+      await waitReady(existing.name);
+      return existing.name;
+    }
+    const created = await req("POST", "/v1/workspaces", { project, grant }, { timeoutMs: 300_000 });
+    if (created.status >= 300) throw new Error(`could not create workspace ${project} (${created.body?.error || created.status}): ${created.body?.message || ""}`);
+    const name = created.body?.name || project;
+    await waitReady(name);
+    return name;
+  }
+
+  async function createSession(workspace, project, { name, agent }) {
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      const res = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/projects/${encodeURIComponent(`pp-${project}`)}/sessions`, {
+        name,
+        agent,
+        kind: "run",
+      });
+      if (res.status < 300 && res.body?.id) return res.body.id;
+      if (![404, 503].includes(res.status) || Date.now() > deadline) {
+        throw new Error(`could not create session in ${workspace} (${res.body?.error || res.status})`);
+      }
+      await sleep(2_000);
+    }
+  }
+
+  async function runAgentTurn({ project, grant, agent, prompt, model = null, title = null, onHeartbeat = null }) {
+    const workspace = await ensureWorker({ project, grant });
+    const sessionId = await createSession(workspace, project, {
+      name: title || `${agent}: ${new Date().toISOString().slice(0, 16).replace("T", " ")}`,
+      agent,
+    });
+    if (model) {
+      const setModel = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/sessions/${encodeURIComponent(sessionId)}/model`, { model });
+      if (setModel.status >= 300) throw new Error(`could not set model ${model} (${setModel.body?.error || setModel.status})`);
+    }
+    const send = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/sessions/${encodeURIComponent(sessionId)}/message`, { text: prompt });
+    if (send.status >= 300) throw new Error(`could not send prompt (${send.body?.error || send.status})`);
+
+    const deadline = Date.now() + turnTimeoutMs;
+    for (;;) {
+      onHeartbeat?.();
+      const tr = await req("GET", `/v1/workspaces/${encodeURIComponent(workspace)}/api/sessions/${encodeURIComponent(sessionId)}/transcript`, undefined, { timeoutMs: 30_000 });
+      if (tr.status === 200 && tr.body && !tr.body.streaming) {
+        const reply = finalAssistantReply(tr.body.records);
+        const errored = Boolean(tr.body.error);
+        return { workspace, sessionId, reply, ok: !errored, error: tr.body.error || null };
+      }
+      if (Date.now() > deadline) throw new Error(`timed out waiting for turn in ${workspace}/${sessionId}`);
+      await sleep(turnPollMs);
+    }
+  }
+
+  async function runRoleTurn({ prime, role, prompt, model = null, title = null, onHeartbeat = null }) {
+    const grants = await listGrants();
+    const grant = grants.find(g => g.role === role && g.provider === "openshell" && g.repos?.includes(`project:${prime}-${g.name}`));
+    if (!grant) throw new Error(`role ${role} is not granted to ${prime} in workspaced`);
+    return runAgentTurn({
+      project: `${prime}-${grant.name}`,
+      grant: grant.name,
+      agent: role,
+      prompt,
+      model,
+      title: title || `${role}: ${prime}`,
+      onHeartbeat,
+    });
+  }
+
+  async function runCommand({ project, grant, agent, command }) {
+    const workspace = await ensureWorker({ project, grant });
+    const sessionId = await createSession(workspace, project, {
+      name: `${agent}: check`,
+      agent,
+    });
+    const res = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/sessions/${encodeURIComponent(sessionId)}/bang`, { command }, { timeoutMs: 120_000 });
+    if (res.status >= 300) {
+      return { workspace, sessionId, ok: false, exitCode: res.body?.exitCode ?? 1, output: res.body?.output || res.body?.message || `status ${res.status}` };
+    }
+    const exitCode = res.body?.exitCode ?? 0;
+    return { workspace, sessionId, ok: exitCode === 0, exitCode, output: res.body?.output || "" };
+  }
+
+  async function consolidateMemory(primeName, { model = null } = {}) {
+    const res = await req("POST", `/v1/workspaces/${encodeURIComponent(primeName)}/consolidate`, model ? { model } : {}, { timeoutMs: 360_000 });
+    if (res.status >= 300) throw new Error(`consolidate ${primeName} failed (${res.body?.error || res.status}): ${res.body?.message || ""}`);
+    return res.body?.result || res.body;
+  }
+
+  async function getMemory(primeName) {
+    const res = await req("GET", `/v1/workspaces/${encodeURIComponent(primeName)}/api/memory`, undefined, { timeoutMs: 20_000 });
+    if (res.status >= 300) return { configured: false, unavailable: true, error: res.body?.error || `status_${res.status}`, core: null, topics: [], inboxCount: 0 };
+    return res.body;
+  }
+
+  async function getMemoryTopic(primeName, slug) {
+    const res = await req("GET", `/v1/workspaces/${encodeURIComponent(primeName)}/api/memory/topics/${encodeURIComponent(slug)}`, undefined, { timeoutMs: 20_000 });
+    return res;
+  }
+
+  return {
+    listWorkspaces,
+    listGrants,
+    ensureWorker,
+    runAgentTurn,
+    runRoleTurn,
+    runCommand,
+    consolidateMemory,
+    getMemory,
+    getMemoryTopic,
+  };
+}

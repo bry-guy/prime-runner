@@ -1,0 +1,22 @@
+{
+  "name": "prime-runner",
+  "version": "0.1.0",
+  "description": "Decoupled prime scheduler, declarative YAML workflow engine on Absurd/Postgres, and out-of-band memory consolidator trigger.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "absurd-sdk": "^0.5.1",
+    "croner": "^11.0.1",
+    "hono": "^4.13.1",
+    "pg": "^8.16.0",
+    "yaml": "^2.9.1"
+  }
+}
