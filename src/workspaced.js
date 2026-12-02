@@ -17,6 +17,15 @@ export function finalAssistantReply(records) {
   return "";
 }
 
+function lastAssistantMarker(records) {
+  if (!Array.isArray(records)) return null;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i];
+    if (rec?.role === "assistant") return `${i}:${rec.id || ""}:${finalAssistantReply([rec]).length}`;
+  }
+  return null;
+}
+
 export function createWorkspacedClient({
   baseUrl,
   token = "",
@@ -83,19 +92,101 @@ export function createWorkspacedClient({
     return name;
   }
 
-  async function createSession(workspace, project, { name, agent }) {
+  async function createSession(workspace, project, { name, agent, kind = "run" }) {
     const deadline = Date.now() + 60_000;
     for (;;) {
       const res = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/projects/${encodeURIComponent(`pp-${project}`)}/sessions`, {
         name,
         agent,
-        kind: "run",
+        kind,
       });
       if (res.status < 300 && res.body?.id) return res.body.id;
       if (![404, 503].includes(res.status) || Date.now() > deadline) {
         throw new Error(`could not create session in ${workspace} (${res.body?.error || res.status})`);
       }
       await sleep(2_000);
+    }
+  }
+
+  async function ensureConversation({ project, grant, agent, model = null, existingSessionId = null }) {
+    const workspace = await ensureWorker({ project, grant });
+    const encWs = encodeURIComponent(workspace);
+    if (existingSessionId) {
+      const tr = await req("GET", `/v1/workspaces/${encWs}/api/sessions/${encodeURIComponent(existingSessionId)}/transcript`, undefined, { timeoutMs: 30_000 });
+      if (tr.status === 200 && tr.body) {
+        return { workspace, sessionId: existingSessionId, records: tr.body.records || [] };
+      }
+    }
+    const st = await req("GET", `/v1/workspaces/${encWs}/api/state`, undefined, { timeoutMs: 30_000 });
+    const proj = st.status === 200 ? (st.body?.projects || []).find(p => p.id === `pp-${project}`) : null;
+    const found = (proj?.sessions || []).find(s => s?.name === agent || s?.title === agent);
+    if (found?.id) {
+      const tr = await req("GET", `/v1/workspaces/${encWs}/api/sessions/${encodeURIComponent(found.id)}/transcript`, undefined, { timeoutMs: 30_000 });
+      if (tr.status === 200 && tr.body) {
+        return { workspace, sessionId: found.id, records: tr.body.records || [] };
+      }
+    }
+    const sessionId = await createSession(workspace, project, { name: agent, agent, kind: "conversation" });
+    if (model) {
+      await req("POST", `/v1/workspaces/${encWs}/api/sessions/${encodeURIComponent(sessionId)}/model`, { model });
+    }
+    return { workspace, sessionId, records: [] };
+  }
+
+  async function sendConversationMessage({
+    project,
+    grant,
+    agent,
+    model = null,
+    existingSessionId = null,
+    text,
+    clientMessageId = null,
+    onDelivered = null,
+    onPoll = null,
+  }) {
+    const { workspace, sessionId, records } = await ensureConversation({ project, grant, agent, model, existingSessionId });
+    const encWs = encodeURIComponent(workspace);
+    const encId = encodeURIComponent(sessionId);
+    const beforeCount = Array.isArray(records) ? records.length : 0;
+    const beforeMarker = lastAssistantMarker(records);
+    const body = { text, mode: "steer", ...(clientMessageId ? { clientMessageId } : {}) };
+
+    let send = await req("POST", `/v1/workspaces/${encWs}/api/sessions/${encId}/message`, body);
+    if (send.status === 409 && send.body?.error === "model_required" && model) {
+      await req("POST", `/v1/workspaces/${encWs}/api/sessions/${encId}/model`, { model });
+      send = await req("POST", `/v1/workspaces/${encWs}/api/sessions/${encId}/message`, body);
+    }
+    if (send.status >= 300) throw new Error(`could not send message (${send.body?.error || send.status})`);
+    await onDelivered?.({ workspace, sessionId });
+
+    const deadline = Date.now() + turnTimeoutMs;
+    let sawStreaming = false;
+    let idlePolls = 0;
+    for (;;) {
+      await onPoll?.();
+      const tr = await req("GET", `/v1/workspaces/${encWs}/api/sessions/${encId}/transcript`, undefined, { timeoutMs: 30_000 });
+      if (tr.status === 200 && tr.body) {
+        if (tr.body.streaming) {
+          sawStreaming = true;
+          idlePolls = 0;
+        } else {
+          const recs = tr.body.records || [];
+          const hasNewReply = lastAssistantMarker(recs) !== beforeMarker;
+          const grew = recs.length > beforeCount;
+          if (sawStreaming || hasNewReply || tr.body.error || (grew && idlePolls >= 1) || idlePolls >= 3) {
+            return {
+              workspace,
+              sessionId,
+              reply: hasNewReply || sawStreaming ? finalAssistantReply(recs) : "",
+              ok: !tr.body.error,
+              error: tr.body.error || null,
+            };
+          }
+          idlePolls += 1;
+        }
+      }
+      if (Date.now() > deadline) throw new Error(`timed out waiting for reply in ${workspace}/${sessionId}`);
+      await sleep(turnPollMs);
     }
   }
 
@@ -176,6 +267,8 @@ export function createWorkspacedClient({
     listWorkspaces,
     listGrants,
     ensureWorker,
+    ensureConversation,
+    sendConversationMessage,
     runAgentTurn,
     runRoleTurn,
     runCommand,

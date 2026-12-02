@@ -8,7 +8,8 @@ import { TimeoutError } from "absurd-sdk";
 import { createPrimesStore } from "../src/primes.js";
 import { evaluateWhen, parseDurationSeconds, renderTemplate } from "../src/template.js";
 import { createConsolidationDebouncer, executeWorkflow } from "../src/workflow.js";
-import { parseApprovalCommand } from "../src/discord.js";
+import { createDiscordNotifier, parseApprovalCommand, parsePrimeApprovalReply, splitMessage } from "../src/discord.js";
+import { createWorkspacedClient } from "../src/workspaced.js";
 import { createApp } from "../src/server.js";
 
 function makeMockCtx({ checkpoints = new Map(), events = new Map(), timeoutEvents = new Set() } = {}) {
@@ -328,6 +329,17 @@ test("discord approval command parser and consolidation debouncer", async () => 
   assert.deepEqual(parseApprovalCommand("REJECT run_abc123"), { approved: false, runId: "run_abc123", note: "" });
   assert.equal(parseApprovalCommand("hello world"), null);
 
+  assert.deepEqual(parsePrimeApprovalReply("yes"), { approved: true, note: "" });
+  assert.deepEqual(parsePrimeApprovalReply("No!"), { approved: false, note: "" });
+  assert.deepEqual(parsePrimeApprovalReply("approve ship it"), { approved: true, note: "ship it" });
+  assert.equal(parsePrimeApprovalReply("no, wait why did it OOM?"), null);
+
+  const fenced = "```js\n" + "const x = 1;\n".repeat(12) + "```";
+  const parts = splitMessage(fenced, 80);
+  assert.ok(parts.length > 1);
+  assert.ok(parts[0].endsWith("\n```"));
+  assert.ok(parts[1].startsWith("```js\n"));
+
   let count = 0;
   const debouncer = createConsolidationDebouncer({
     workspaced: { async consolidateMemory() { count += 1; } },
@@ -340,4 +352,133 @@ test("discord approval command parser and consolidation debouncer", async () => 
   await new Promise(r => setTimeout(r, 70));
   assert.equal(count, 1, "burst coalesces into one consolidation");
   debouncer.clear();
+});
+
+test("discord guild mode auto-creates category/channel/webhook, posts as prime, and routes approvals vs chat", async () => {
+  const channels = [];
+  const webhooks = new Map();
+  const calls = [];
+  let nextId = 100;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url).replace("https://discord.com/api/v10", "");
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ method, path: u, body, auth: init.headers?.authorization || null });
+    if (method === "GET" && u === "/guilds/g1/channels") return new Response(JSON.stringify(channels), { status: 200 });
+    if (method === "POST" && u === "/guilds/g1/channels") {
+      const ch = { id: `ch_${++nextId}`, ...body };
+      channels.push(ch);
+      return new Response(JSON.stringify(ch), { status: 200 });
+    }
+    if (method === "GET" && /^\/channels\/([^/]+)\/webhooks$/.test(u)) {
+      const id = u.split("/")[2];
+      return new Response(JSON.stringify(webhooks.get(id) || []), { status: 200 });
+    }
+    if (method === "POST" && /^\/channels\/([^/]+)\/webhooks$/.test(u)) {
+      const id = u.split("/")[2];
+      const wh = { id: `wh_${++nextId}`, token: `tok_${nextId}`, name: body.name };
+      webhooks.set(id, [...(webhooks.get(id) || []), wh]);
+      return new Response(JSON.stringify(wh), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const primesMap = { labrat: { name: "labrat", displayName: "Labrat", description: "Cluster watch" } };
+  const primes = { all: () => primesMap, get: n => primesMap[n] || null };
+  let pending = { run_id: "run_42", step_id: "approve" };
+  const decisions = [];
+  const chats = [];
+
+  const discord = createDiscordNotifier({
+    token: "bot-tok",
+    ownerUserId: "u_owner",
+    guildId: "g1",
+    publicUrl: "https://pi.bry-guy.net",
+    primes,
+    pendingApprovalForPrime: async p => (p === "labrat" ? pending : null),
+    onDecision: async d => { decisions.push(d); pending = null; return true; },
+    onChat: async req => {
+      chats.push(req.text);
+      await req.onDelivered?.();
+      return { ok: true, reply: "All pods healthy." };
+    },
+    fetchImpl,
+    log: () => {},
+  });
+
+  await discord.syncChannels();
+  // Second sync is idempotent (no duplicate category or channel).
+  await discord.syncChannels();
+  assert.equal(channels.length, 2);
+  assert.equal(channels[0].name, "Primes");
+  assert.equal(channels[0].type, 4);
+  assert.equal(channels[1].name, "labrat");
+  assert.equal(channels[1].parent_id, channels[0].id);
+
+  await discord.sendReport({ prime: "labrat", workflow: "__brief__", runId: "run_1", text: "Everything green." });
+  const whPosts = () => calls.filter(c => c.path.startsWith("/webhooks/"));
+  assert.equal(whPosts().length, 1);
+  assert.equal(whPosts()[0].body.username, "Labrat");
+  assert.equal(whPosts()[0].auth, null);
+
+  // Non-owner message is ignored.
+  await discord.handleMessage({ id: "m0", channel_id: channels[1].id, author: { id: "u_other" }, content: "yes" });
+  assert.equal(decisions.length, 0);
+
+  // Chat question while approval is pending still routes to onChat.
+  await discord.handleMessage({ id: "m1", channel_id: channels[1].id, author: { id: "u_owner" }, content: "no, wait why did it OOM?" });
+  assert.deepEqual(chats, ["no, wait why did it OOM?"]);
+  assert.equal(decisions.length, 0);
+  assert.ok(calls.some(c => c.method === "PUT" && c.path.includes(`/messages/m1/reactions/`)));
+  assert.equal(whPosts().at(-1).body.content, "All pods healthy.");
+
+  // Short "yes" resolves the pending approval for labrat.
+  await discord.handleMessage({ id: "m2", channel_id: channels[1].id, author: { id: "u_owner" }, content: "yes" });
+  assert.deepEqual(decisions, [{ runId: "run_42", approved: true, note: "", by: "discord:u_owner" }]);
+});
+
+test("workspaced sendConversationMessage reuses existing prime conversation and returns new reply", async () => {
+  let records = [{ id: "a0", role: "assistant", text: "Old reply" }];
+  let delivered = null;
+  let polls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url).replace("http://ws", "");
+    const method = init.method || "GET";
+    if (method === "GET" && u === "/v1/workspaces") {
+      return new Response(JSON.stringify({ workspaces: [{ name: "labrat", repository: "project:labrat", grant: "labrat", provider: "openshell" }] }), { status: 200 });
+    }
+    if (method === "POST" && u === "/v1/workspaces/labrat/wake") return new Response("{}", { status: 200 });
+    if (method === "GET" && u === "/v1/workspaces/labrat/api/health") return new Response("{}", { status: 200 });
+    if (method === "GET" && u === "/v1/workspaces/labrat/api/state") {
+      return new Response(JSON.stringify({ projects: [{ id: "pp-labrat", sessions: [{ id: "sess_conv", name: "labrat" }] }] }), { status: 200 });
+    }
+    if (method === "POST" && u === "/v1/workspaces/labrat/api/sessions/sess_conv/message") {
+      records = [...records, { id: "u1", role: "user", text: "status?" }];
+      return new Response("{}", { status: 200 });
+    }
+    if (method === "GET" && u === "/v1/workspaces/labrat/api/sessions/sess_conv/transcript") {
+      polls += 1;
+      if (polls === 2) return new Response(JSON.stringify({ streaming: true, records }), { status: 200 });
+      if (polls >= 3) {
+        records = [...records, { id: "a1", role: "assistant", text: "Cluster looks healthy." }];
+        return new Response(JSON.stringify({ streaming: false, records }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ streaming: false, records }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const ws = createWorkspacedClient({ baseUrl: "http://ws", fetchImpl, turnPollMs: 5 });
+  const out = await ws.sendConversationMessage({
+    project: "labrat",
+    grant: "labrat",
+    agent: "labrat",
+    text: "status?",
+    clientMessageId: "discord:m1",
+    onDelivered: info => { delivered = info; },
+  });
+  assert.deepEqual(delivered, { workspace: "labrat", sessionId: "sess_conv" });
+  assert.equal(out.sessionId, "sess_conv");
+  assert.equal(out.ok, true);
+  assert.equal(out.reply, "Cluster looks healthy.");
 });
