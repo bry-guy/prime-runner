@@ -109,5 +109,31 @@ export function createRunStore(pool) {
       );
       return rows[0] || null;
     },
+    async pendingApprovalForPrime(prime) {
+      const { rows } = await pool.query(
+        `SELECT a.*
+           FROM prime_runner_approvals a
+           JOIN prime_runner_runs r ON r.run_id = a.run_id
+          WHERE r.prime = $1 AND a.status = 'pending'
+          ORDER BY a.created_at DESC LIMIT 1`,
+        [prime],
+      );
+      return rows[0] || null;
+    },
+    async getConversation(prime) {
+      const { rows } = await pool.query(
+        `SELECT session_id FROM prime_runner_conversations WHERE prime = $1`,
+        [prime],
+      );
+      return rows[0]?.session_id || null;
+    },
+    async setConversation(prime, sessionId) {
+      await pool.query(
+        `INSERT INTO prime_runner_conversations (prime, session_id, updated_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (prime) DO UPDATE SET session_id = EXCLUDED.session_id, updated_at = now()`,
+        [prime, sessionId],
+      );
+    },
   };
 }

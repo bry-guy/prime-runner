@@ -63,6 +63,12 @@ spec:
                   name: prime-runner-discord
                   key: owner-user-id
                   optional: true
+            - name: DISCORD_GUILD_ID
+              valueFrom:
+                secretKeyRef:
+                  name: prime-runner-discord
+                  key: guild-id
+                  optional: true
             - name: PI_WEB_PUBLIC_URL
               valueFrom:
                 secretKeyRef:
