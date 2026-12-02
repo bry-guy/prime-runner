@@ -43,9 +43,9 @@ spec:
               value: /etc/prime-runner/primes
             - name: WORKSPACED_URL
               value: http://pi-workspaced.pi-workspaced.svc.cluster.local:3150
-            # Keep off until cutover from selfhost/platform/pi-agents CronJob.
+            # Sole scheduler for prime briefs (the pi-agents labrat CronJob is suspended).
             - name: PRIME_RUNNER_SCHEDULES
-              value: "0"
+              value: "1"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
