@@ -30,3 +30,9 @@ CREATE TABLE IF NOT EXISTS prime_runner_approvals (
   decided_at TIMESTAMPTZ,
   PRIMARY KEY (run_id, step_id)
 );
+
+CREATE TABLE IF NOT EXISTS prime_runner_conversations (
+  prime TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
