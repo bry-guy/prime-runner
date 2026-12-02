@@ -40,8 +40,32 @@ let decideFn = null;
 const notifier = createDiscordNotifier({
   token: env.DISCORD_BOT_TOKEN || "",
   ownerUserId: env.DISCORD_OWNER_USER_ID || "",
+  guildId: env.DISCORD_GUILD_ID || "",
+  categoryName: env.DISCORD_CATEGORY_NAME || "Primes",
   publicUrl: env.PI_WEB_PUBLIC_URL || "",
+  primes,
   onDecision: async ({ runId, approved, by, note }) => Boolean(decideFn && await decideFn(runId, approved, { by, note })),
+  pendingApprovalForPrime: primeName => store.pendingApprovalForPrime(primeName),
+  onChat: async ({ prime: primeName, text, messageId, onDelivered }) => {
+    const prime = primes.get(primeName);
+    if (!prime) throw new Error(`unknown prime ${primeName}`);
+    const existingSessionId = await store.getConversation(prime.name);
+    const out = await workspaced.sendConversationMessage({
+      project: prime.name,
+      grant: prime.grant,
+      agent: prime.name,
+      model: prime.model,
+      existingSessionId,
+      text,
+      clientMessageId: messageId ? `discord:${messageId}` : null,
+      onDelivered,
+    });
+    if (out.sessionId && out.sessionId !== existingSessionId) {
+      await store.setConversation(prime.name, out.sessionId);
+    }
+    if (prime.memory) consolidator.trigger(prime.name, { model: prime.model });
+    return out;
+  },
 });
 
 registerWorkflowTask(absurd, { primes, workspaced, store, notifier, consolidator });
@@ -59,13 +83,16 @@ const scheduler = createScheduler({
   },
 });
 scheduler.sync();
-const syncInterval = setInterval(() => scheduler.sync(), 30_000);
+const syncInterval = setInterval(() => {
+  scheduler.sync();
+  notifier.syncChannels?.().catch(() => {});
+}, 30_000);
 syncInterval.unref?.();
 
 notifier.start();
 const worker = await absurd.startWorker({ concurrency: Number(env.ABSURD_CONCURRENCY || 4), claimTimeout: 180 });
 const server = serve({ fetch: app.fetch, port, hostname: host });
-console.log(`prime-runner listening on ${host}:${port} (primes=${Object.keys(primes.all()).length}, schedules=${schedulesEnabled ? "on" : "off"}, discord=${notifier.enabled ? "on" : "off"})`);
+console.log(`prime-runner listening on ${host}:${port} (primes=${Object.keys(primes.all()).length}, schedules=${schedulesEnabled ? "on" : "off"}, discord=${notifier.enabled ? (env.DISCORD_GUILD_ID ? "guild" : "dm") : "off"})`);
 
 async function shutdown() {
   clearInterval(syncInterval);
