@@ -70,6 +70,8 @@ function buildPrime(folderName, { primeYamlText, briefText = "", workflowFiles =
   }
   return {
     name,
+    displayName: typeof raw.displayName === "string" && raw.displayName.trim() ? raw.displayName.trim() : null,
+    avatarUrl: typeof raw.avatarUrl === "string" && raw.avatarUrl.trim() ? raw.avatarUrl.trim() : null,
     description: typeof raw.description === "string" ? raw.description : "",
     model: typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : null,
     schedule: typeof raw.schedule === "string" && raw.schedule.trim() ? raw.schedule.trim() : null,
