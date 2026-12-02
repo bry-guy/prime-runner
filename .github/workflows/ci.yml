@@ -21,7 +21,6 @@ jobs:
       - run: npm ci
       - run: npm test
 
-  # Builds the multi-arch image on pull requests without pushing it.
   image-build:
     if: github.event_name == 'pull_request'
     needs: test
@@ -37,7 +36,6 @@ jobs:
           push: false
           cache-from: type=gha,scope=prime-runner
 
-  # Publishes the image that deploy/k8s runs. Forks skip this job.
   publish:
     if: github.repository == 'bry-guy/prime-runner' && github.event_name != 'pull_request'
     needs: test
