@@ -2,6 +2,7 @@
   "name": "prime-runner",
   "version": "0.1.0",
   "description": "Decoupled prime scheduler, declarative YAML workflow engine on Absurd/Postgres, and out-of-band memory consolidator trigger.",
+  "license": "MIT",
   "type": "module",
   "private": true,
   "engines": {
