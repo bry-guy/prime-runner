@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { TimeoutError } from "absurd-sdk";
-import { createPrimesStore } from "../src/primes.js";
-import { evaluateWhen, parseDurationSeconds, renderTemplate } from "../src/template.js";
+import { createPrimesStore, parseWorkflowSpec } from "../src/primes.js";
+import { assertSafeShellTemplate, evaluateWhen, parseDurationSeconds, renderShellTemplate, renderTemplate, shellQuote } from "../src/template.js";
+import { drainWorkerFollowUps, FOLLOW_UP_WORKFLOW } from "../src/follow-ups.js";
 import { createConsolidationDebouncer, executeWorkflow } from "../src/workflow.js";
 import { createDiscordNotifier, parseApprovalCommand, parsePrimeApprovalReply, splitMessage } from "../src/discord.js";
 import { createWorkspacedClient } from "../src/workspaced.js";
@@ -58,7 +59,7 @@ function makeMemoryStore() {
   return {
     runs,
     approvals,
-    async recordRun(r) { runs.set(r.runId, { run_id: r.runId, task_id: r.taskId, prime: r.prime, workflow: r.workflow, kind: r.kind, status: "queued", steps: {}, approvals: [] }); },
+    async recordRun(r) { runs.set(r.runId, { run_id: r.runId, task_id: r.taskId, prime: r.prime, workflow: r.workflow, kind: r.kind, status: "queued", input: r.input || {}, steps: {}, approvals: [] }); },
     async updateRun(runId, patch) {
       const cur = runs.get(runId) || { run_id: runId, steps: {}, approvals: [] };
       if (patch.status) cur.status = patch.status;
@@ -481,4 +482,249 @@ test("workspaced sendConversationMessage reuses existing prime conversation and 
   assert.equal(out.sessionId, "sess_conv");
   assert.equal(out.ok, true);
   assert.equal(out.reply, "Cluster looks healthy.");
+});
+
+test("shell template escaping quotes untrusted input and rejects quoted interpolations", async () => {
+  assert.equal(shellQuote("a'b; $(rm -rf /)"), "'a'\\''b; $(rm -rf /)'");
+  assert.equal(
+    renderShellTemplate("kubectl -n {{ input.ns }} get pod {{ input.pod }}", {
+      input: { ns: "acq; id", pod: "qbit'$(whoami)" },
+    }),
+    "kubectl -n 'acq; id' get pod 'qbit'\\''$(whoami)'",
+  );
+  assert.equal(
+    renderShellTemplate('curl -sfS -H "Authorization: Bearer $TOKEN" "$URL/x"', {}),
+    'curl -sfS -H "Authorization: Bearer $TOKEN" "$URL/x"',
+  );
+  assert.throws(() => assertSafeShellTemplate('echo "{{ input.msg }}"'), /must not wrap/);
+  assert.throws(() => assertSafeShellTemplate("echo '{{ input.msg }}'"), /must not wrap/);
+  assert.throws(
+    () => parseWorkflowSpec({ name: "bad", steps: [{ id: "s1", type: "run", command: 'echo "{{ input.x }}"' }] }, "bad"),
+    /must not wrap/,
+  );
+  assert.throws(
+    () => parseWorkflowSpec({ name: "badw", steps: [{ id: "w1", type: "wait", command: "test '{{ input.x }}' = ok" }] }, "badw"),
+    /must not wrap/,
+  );
+
+  const ran = [];
+  const primes = {
+    get: name => name === "labrat" ? {
+      name: "labrat",
+      grant: "labrat",
+      model: "anthropic/claude-opus-5-5",
+      memory: false,
+      roles: [],
+      workflows: {
+        check: parseWorkflowSpec({
+          name: "check",
+          steps: [{ id: "cmd", type: "run", command: "echo {{ input.target }}" }],
+        }, "check"),
+      },
+    } : null,
+  };
+  const workspaced = {
+    async runCommand(req) { ran.push(req.command); return { ok: true, exitCode: 0, output: "ok" }; },
+  };
+  await executeWorkflow(
+    { runId: "run_esc", prime: "labrat", workflow: "check", input: { target: "svc; touch /tmp/pwn" } },
+    makeMockCtx(),
+    { primes, workspaced, store: makeMemoryStore() },
+  );
+  assert.deepEqual(ran, ["echo 'svc; touch /tmp/pwn'"]);
+});
+
+test("server bearer auth guards /v1/* while leaving /healthz open", async () => {
+  const primes = { all: () => ({}), get: () => null, error: () => null };
+  const store = makeMemoryStore();
+  const absurd = {
+    async spawn() { return { taskID: "t1", created: true }; },
+    async cancelTask() {},
+  };
+  const { app } = createApp({ primes, absurd, store, workspaced: {}, token: "secret-token-123" });
+
+  assert.equal((await app.request("/healthz")).status, 200);
+  assert.equal((await app.request("/v1/primes")).status, 401);
+  assert.equal((await app.request("/v1/primes", { headers: { authorization: "Bearer wrong" } })).status, 401);
+  assert.equal((await app.request("/v1/primes", { headers: { authorization: "secret-token-123" } })).status, 401);
+  assert.equal((await app.request("/v1/primes", { headers: { authorization: "Bearer secret-token-123" } })).status, 200);
+});
+
+test("built-in __follow_up__ workflow sleeps, runs agent with followUpDepth, drains follow-ups, reports, and consolidates", async () => {
+  const events = [];
+  const primes = {
+    get: name => name === "labrat" ? {
+      name: "labrat",
+      grant: "labrat",
+      model: "anthropic/claude-opus-5-5",
+      memory: true,
+      roles: [],
+      brief: "Check cluster.",
+      workflows: {},
+    } : null,
+  };
+  const workspaced = {
+    async runAgentTurn(req) {
+      events.push({ type: "agent", prompt: req.prompt, followUpDepth: req.followUpDepth });
+      return { workspace: "labrat", sessionId: "s_fu", reply: "Pod recovered.", ok: true, error: null };
+    },
+    async consolidateMemory(name) {
+      events.push({ type: "consolidate", name });
+      return { ok: true };
+    },
+  };
+  const notifier = {
+    async sendReport(rep) { events.push({ type: "report", ...rep }); },
+  };
+  const onFollowUps = async info => {
+    events.push({ type: "drain", prime: info.prime.name, workspace: info.workspace, depth: info.depth });
+    return { drained: 0 };
+  };
+  const ctx = makeMockCtx();
+  const store = makeMemoryStore();
+
+  const res = await executeWorkflow(
+    {
+      runId: "run_fu1",
+      prime: "labrat",
+      workflow: FOLLOW_UP_WORKFLOW,
+      input: { requestId: "req-1", delaySeconds: 900, due: "2026-12-23T10:00:00Z", note: "Recheck qbit pod", depth: 2 },
+    },
+    ctx,
+    { primes, workspaced, store, notifier, onFollowUps },
+  );
+
+  assert.equal(res.status, "completed");
+  assert.deepEqual(ctx.sleeps, [["wait", 900]]);
+  assert.deepEqual(events, [
+    { type: "agent", prompt: "Recheck qbit pod", followUpDepth: 2 },
+    { type: "drain", prime: "labrat", workspace: "labrat", depth: 2 },
+    { type: "report", prime: "labrat", workflow: FOLLOW_UP_WORKFLOW, runId: "run_fu1", text: "Pod recovered." },
+    { type: "consolidate", name: "labrat" },
+  ]);
+});
+
+test("drainWorkerFollowUps schedules, clamps due time, enforces limits, cancels, and acks with run ids", async () => {
+  const nowMs = Date.parse("2026-12-23T08:00:00.000Z");
+  const prime = { name: "labrat", grant: "labrat", model: "anthropic/claude-opus-5-5", memory: true, roles: [], workflows: {} };
+  const store = makeMemoryStore();
+  let taskSeq = 0;
+  const cancelledTasks = [];
+  const absurd = {
+    async spawn(_name, _params, opts) {
+      taskSeq += 1;
+      return { taskID: `task_${taskSeq}`, created: true, opts };
+    },
+    async cancelTask(taskId) { cancelledTasks.push(taskId); },
+  };
+  const { spawnWorkflow, cancelRun } = createApp({
+    primes: { all: () => ({ labrat: prime }), get: n => (n === "labrat" ? prime : null), error: () => null },
+    absurd,
+    store,
+    workspaced: {},
+  });
+
+  const acks = [];
+  let workerRequests = [
+    { id: "r1", due: "2026-12-23T08:02:00.000Z", note: "Check pod soon" },
+    { id: "r2", due: "2026-12-23T09:00:00.000Z", note: "Check pod later" },
+    { id: "r_empty", due: "2026-12-23T09:00:00.000Z", note: "   " },
+    { id: "r_far", due: "2027-03-01T00:00:00.000Z", note: "Too far" },
+  ];
+  const workspaced = {
+    async getFollowUps() { return { unavailable: false, requests: workerRequests }; },
+    async ackFollowUps(_ws, payload) { acks.push(payload); return { ok: true }; },
+  };
+
+  const first = await drainWorkerFollowUps({
+    prime,
+    workspace: "labrat",
+    depth: 0,
+    workspaced,
+    store,
+    spawnWorkflow,
+    cancelRun,
+    now: () => nowMs,
+  });
+
+  assert.equal(first.drained, 4);
+  assert.equal(first.scheduled.length, 2);
+  assert.equal(first.scheduled[0].due, "2026-12-23T08:10:00.000Z");
+  assert.equal(first.scheduled[1].due, "2026-12-23T09:00:00.000Z");
+  assert.equal(first.refused.length, 2);
+  assert.deepEqual(acks[0].ids, ["r1", "r2", "r_empty", "r_far"]);
+  assert.equal(acks[0].pending.length, 2);
+  assert.equal(acks[0].pending[0].id, first.scheduled[0].runId);
+
+  const firstRunId = first.scheduled[0].runId;
+  workerRequests = [{ id: "c1", cancel: firstRunId }];
+  const second = await drainWorkerFollowUps({
+    prime,
+    workspace: "labrat",
+    depth: 0,
+    workspaced,
+    store,
+    spawnWorkflow,
+    cancelRun,
+    now: () => nowMs,
+  });
+  assert.deepEqual(second.cancelled, [firstRunId]);
+  assert.deepEqual(cancelledTasks, ["task_1"]);
+  assert.equal(acks[1].pending.length, 1);
+  assert.equal(acks[1].pending[0].id, first.scheduled[1].runId);
+
+  workerRequests = [{ id: "r_chain", due: "2026-12-23T09:30:00.000Z", note: "Too deep" }];
+  const third = await drainWorkerFollowUps({
+    prime,
+    workspace: "labrat",
+    depth: 3,
+    workspaced,
+    store,
+    spawnWorkflow,
+    cancelRun,
+    now: () => nowMs,
+  });
+  assert.equal(third.scheduled.length, 0);
+  assert.equal(third.refused.length, 1);
+  assert.match(third.refused[0].reason, /chain limit/);
+});
+
+test("workspaced client passes followUpDepth on session create and drains follow-up routes", async () => {
+  const seen = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url).replace("http://ws", "");
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : null;
+    seen.push({ method, u, body });
+    if (method === "GET" && u === "/v1/workspaces") {
+      return new Response(JSON.stringify({ workspaces: [{ name: "labrat", repository: "project:labrat", grant: "labrat", provider: "openshell" }] }), { status: 200 });
+    }
+    if (method === "POST" && u === "/v1/workspaces/labrat/wake") return new Response("{}", { status: 200 });
+    if (method === "GET" && u === "/v1/workspaces/labrat/api/health") return new Response("{}", { status: 200 });
+    if (method === "POST" && u === "/v1/workspaces/labrat/api/projects/pp-labrat/sessions") {
+      return new Response(JSON.stringify({ id: "sess_1" }), { status: 200 });
+    }
+    if (method === "POST" && u === "/v1/workspaces/labrat/api/sessions/sess_1/message") return new Response("{}", { status: 200 });
+    if (method === "GET" && u === "/v1/workspaces/labrat/api/sessions/sess_1/transcript") {
+      return new Response(JSON.stringify({ streaming: false, records: [{ role: "assistant", text: "Done" }] }), { status: 200 });
+    }
+    if (method === "GET" && u === "/v1/workspaces/labrat/api/follow-ups") {
+      return new Response(JSON.stringify({ requests: [{ id: "req1", due: "2026-12-23T10:00:00Z", note: "check" }] }), { status: 200 });
+    }
+    if (method === "POST" && u === "/v1/workspaces/labrat/api/follow-ups/ack") {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const ws = createWorkspacedClient({ baseUrl: "http://ws", fetchImpl, turnPollMs: 5 });
+  await ws.runAgentTurn({ project: "labrat", grant: "labrat", agent: "labrat", prompt: "hi", followUpDepth: 1 });
+  const created = seen.find(s => s.u.endsWith("/sessions"));
+  assert.equal(created.body.followUpDepth, 1);
+
+  const got = await ws.getFollowUps("labrat");
+  assert.equal(got.unavailable, false);
+  assert.equal(got.requests.length, 1);
+  await ws.ackFollowUps("labrat", { ids: ["req1"], pending: [], refused: [] });
+  assert.ok(seen.some(s => s.method === "POST" && s.u.endsWith("/api/follow-ups/ack")));
 });

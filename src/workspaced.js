@@ -92,14 +92,16 @@ export function createWorkspacedClient({
     return name;
   }
 
-  async function createSession(workspace, project, { name, agent, kind = "run" }) {
+  async function createSession(workspace, project, { name, agent, kind = "run", followUpDepth = null }) {
     const deadline = Date.now() + 60_000;
+    const body = {
+      name,
+      agent,
+      kind,
+      ...(Number.isInteger(followUpDepth) && followUpDepth >= 0 ? { followUpDepth } : {}),
+    };
     for (;;) {
-      const res = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/projects/${encodeURIComponent(`pp-${project}`)}/sessions`, {
-        name,
-        agent,
-        kind,
-      });
+      const res = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/projects/${encodeURIComponent(`pp-${project}`)}/sessions`, body);
       if (res.status < 300 && res.body?.id) return res.body.id;
       if (![404, 503].includes(res.status) || Date.now() > deadline) {
         throw new Error(`could not create session in ${workspace} (${res.body?.error || res.status})`);
@@ -126,7 +128,7 @@ export function createWorkspacedClient({
         return { workspace, sessionId: found.id, records: tr.body.records || [] };
       }
     }
-    const sessionId = await createSession(workspace, project, { name: agent, agent, kind: "conversation" });
+    const sessionId = await createSession(workspace, project, { name: agent, agent, kind: "conversation", followUpDepth: 0 });
     if (model) {
       await req("POST", `/v1/workspaces/${encWs}/api/sessions/${encodeURIComponent(sessionId)}/model`, { model });
     }
@@ -190,11 +192,12 @@ export function createWorkspacedClient({
     }
   }
 
-  async function runAgentTurn({ project, grant, agent, prompt, model = null, title = null, onHeartbeat = null }) {
+  async function runAgentTurn({ project, grant, agent, prompt, model = null, title = null, followUpDepth = null, onHeartbeat = null }) {
     const workspace = await ensureWorker({ project, grant });
     const sessionId = await createSession(workspace, project, {
       name: title || `${agent}: ${new Date().toISOString().slice(0, 16).replace("T", " ")}`,
       agent,
+      followUpDepth,
     });
     if (model) {
       const setModel = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/sessions/${encodeURIComponent(sessionId)}/model`, { model });
@@ -263,6 +266,19 @@ export function createWorkspacedClient({
     return res;
   }
 
+  async function getFollowUps(workspace) {
+    const res = await req("GET", `/v1/workspaces/${encodeURIComponent(workspace)}/api/follow-ups`, undefined, { timeoutMs: 20_000 });
+    if (res.status === 404 || res.status === 501) return { unavailable: true, requests: [] };
+    if (res.status >= 300) throw new Error(`get follow-ups from ${workspace} failed (${res.body?.error || res.status})`);
+    return { unavailable: false, requests: Array.isArray(res.body?.requests) ? res.body.requests : [] };
+  }
+
+  async function ackFollowUps(workspace, { ids = [], pending = [], refused = [] }) {
+    const res = await req("POST", `/v1/workspaces/${encodeURIComponent(workspace)}/api/follow-ups/ack`, { ids, pending, refused }, { timeoutMs: 20_000 });
+    if (res.status >= 300) throw new Error(`ack follow-ups on ${workspace} failed (${res.body?.error || res.status})`);
+    return res.body;
+  }
+
   return {
     listWorkspaces,
     listGrants,
@@ -275,5 +291,7 @@ export function createWorkspacedClient({
     consolidateMemory,
     getMemory,
     getMemoryTopic,
+    getFollowUps,
+    ackFollowUps,
   };
 }

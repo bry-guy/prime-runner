@@ -389,9 +389,10 @@ export function createDiscordNotifier({
     handleMessage,
     async sendReport({ prime, workflow, runId, text }) {
       const link = publicUrl ? `\n<${publicUrl.replace(/\/+$/, "")}/?prime=${encodeURIComponent(prime)}&run=${encodeURIComponent(runId)}>` : "";
+      const label = workflow === "__brief__" ? "scheduled check" : workflow === "__follow_up__" ? "follow-up" : workflow;
       const body = guildId
-        ? `${text}\n*${workflow === "__brief__" ? "scheduled check" : workflow}* · \`${runId}\`${link}`
-        : `**[${prime}/${workflow}]** (\`${runId}\`)\n${text}${link}`;
+        ? `${text}\n*${label}* · \`${runId}\`${link}`
+        : `**[${prime}/${label}]** (\`${runId}\`)\n${text}${link}`;
       await sendAsPrime(prime, body);
     },
     async sendApproval({ prime, workflow, runId, stepId, prompt }) {

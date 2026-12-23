@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
+import { assertSafeShellTemplate } from "./template.js";
 
 const NAME_RE = /^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?$/;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -45,6 +46,8 @@ export function parseWorkflowSpec(raw, fallbackName) {
     }
     if (step.type === "agent" && typeof step.prompt !== "string") throw new Error(`${name}.${step.id}: agent step requires prompt`);
     if (step.type === "run" && typeof step.command !== "string") throw new Error(`${name}.${step.id}: run step requires command`);
+    if (step.type === "run") assertSafeShellTemplate(step.command);
+    if (step.type === "wait" && typeof step.command === "string") assertSafeShellTemplate(step.command);
     if (step.type === "ask" && typeof step.prompt !== "string") throw new Error(`${name}.${step.id}: ask step requires prompt`);
     return { ...step };
   });

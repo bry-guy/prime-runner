@@ -3,7 +3,8 @@
 // step-id checkpoints, heartbeat lease extension for long agent turns, and a beginStep/completeStep
 // wrapper around awaitEvent to avoid Absurd #96 (timed-out awaitEvent re-arming on replay).
 import { TimeoutError } from "absurd-sdk";
-import { evaluateWhen, parseDurationSeconds, renderTemplate } from "./template.js";
+import { FOLLOW_UP_WORKFLOW } from "./follow-ups.js";
+import { evaluateWhen, parseDurationSeconds, renderShellTemplate, renderTemplate } from "./template.js";
 
 export const WORKFLOW_TASK_NAME = "run-workflow";
 
@@ -58,6 +59,7 @@ export async function executeWorkflow(params, ctx, {
   store,
   notifier = null,
   consolidator = null,
+  onFollowUps = null,
   claimTimeoutSec = 180,
 } = {}) {
   const { runId, prime: primeName, workflow: workflowName, input = {}, briefOverride = null } = params;
@@ -68,11 +70,26 @@ export async function executeWorkflow(params, ctx, {
     ? {
         name: "__brief__",
         steps: [
-          { id: "brief", type: "agent", prompt: briefOverride || prime.brief || "Run standing check." },
+          { id: "brief", type: "agent", prompt: briefOverride || prime.brief || "Run standing check.", followUpDepth: 0 },
           ...(prime.memory ? [{ id: "consolidate", type: "consolidate" }] : []),
         ],
       }
-    : prime.workflows[workflowName];
+    : workflowName === FOLLOW_UP_WORKFLOW
+      ? {
+          name: FOLLOW_UP_WORKFLOW,
+          steps: [
+            ...(Number(input?.delaySeconds) > 0 ? [{ id: "wait", type: "sleep", seconds: Number(input.delaySeconds) }] : []),
+            {
+              id: "run",
+              type: "agent",
+              prompt: String(input?.note || "Run scheduled follow-up."),
+              followUpDepth: Number.isInteger(input?.depth) && input.depth >= 0 ? input.depth : 1,
+              notify: true,
+            },
+            ...(prime.memory ? [{ id: "consolidate", type: "consolidate" }] : []),
+          ],
+        }
+      : prime.workflows[workflowName];
   if (!spec) throw new Error(`unknown workflow ${primeName}/${workflowName}`);
 
   const stepResults = {};
@@ -89,7 +106,7 @@ export async function executeWorkflow(params, ctx, {
       }
 
       if (step.type === "run") {
-        const command = renderTemplate(step.command, scope());
+        const command = renderShellTemplate(step.command, scope());
         const out = await ctx.step(step.id, () => withHeartbeat(ctx, claimTimeoutSec, () => workspaced.runCommand({
           project: prime.name,
           grant: prime.grant,
@@ -102,6 +119,11 @@ export async function executeWorkflow(params, ctx, {
       } else if (step.type === "agent") {
         const prompt = renderTemplate(step.prompt, scope());
         const model = step.model || prime.model;
+        const followUpDepth = step.followUps === false
+          ? null
+          : Number.isInteger(step.followUpDepth) && step.followUpDepth >= 0
+            ? step.followUpDepth
+            : 0;
         const out = await ctx.step(step.id, () => withHeartbeat(ctx, claimTimeoutSec, () => workspaced.runAgentTurn({
           project: prime.name,
           grant: prime.grant,
@@ -109,10 +131,14 @@ export async function executeWorkflow(params, ctx, {
           prompt,
           model,
           title: `${prime.name}: ${spec.name}/${step.id}`,
+          followUpDepth,
           onHeartbeat: () => ctx.heartbeat?.(claimTimeoutSec).catch(() => {}),
         })));
         stepResults[step.id] = out;
         await store?.updateRun(runId, { steps: stepResults });
+        if (onFollowUps && followUpDepth !== null && out.workspace) {
+          await ctx.step(`${step.id}:follow-ups`, () => onFollowUps({ prime, workspace: out.workspace, depth: followUpDepth }));
+        }
         if (prime.memory && step.consolidate === "debounce" && consolidator) consolidator.trigger(prime.name, { model: prime.model });
         if (!out.ok && step.continueOnError !== true) throw new Error(`agent step ${step.id} failed: ${out.error || "unknown error"}`);
         if (step.notify && notifier && out.reply) {
@@ -195,7 +221,7 @@ export async function executeWorkflow(params, ctx, {
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           const checkId = `${step.id}:check:${attempt}`;
           if (step.command) {
-            const command = renderTemplate(step.command, scope());
+            const command = renderShellTemplate(step.command, scope());
             last = await ctx.step(checkId, () => workspaced.runCommand({
               project: prime.name,
               grant: prime.grant,
