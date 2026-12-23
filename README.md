@@ -108,7 +108,7 @@ Templates use `{{ path }}` with `prime.name`, `prime.model`, `input.*`, and `ste
 | `GET /v1/primes/:name/memory`, `GET /v1/primes/:name/memory/topics/:slug` | Read the prime's memory through workspaced. |
 | `POST /v1/primes/:name/consolidate` | Consolidate memory now. |
 
-**The API has no authentication.** Anyone who can reach it can start runs and approve gates. Keep it on a private network (for example, a cluster-internal Service that only pi-web calls).
+When `PRIME_RUNNER_TOKEN` is set, every `/v1/*` route requires `Authorization: Bearer <token>` (`/healthz` stays open). When unset, the API has no authentication, so keep it on a private network.
 
 ## Configuration
 
@@ -117,6 +117,7 @@ Templates use `{{ path }}` with `prime.name`, `prime.model`, `input.*`, and `ste
 | `DATABASE_URL` | yes | none | Postgres connection string. |
 | `WORKSPACED_URL` | yes | none | Base URL of pi-web's workspaced. |
 | `WORKSPACED_TOKEN` | no | none | Bearer token sent to workspaced. |
+| `PRIME_RUNNER_TOKEN` | no | none | When set, requires `Authorization: Bearer <token>` on all `/v1/*` API routes. |
 | `PRIMES_DIR` | no | `/etc/prime-runner/primes` | Directory of prime definitions. |
 | `PRIME_RUNNER_SCHEDULES` | no | off | Set to `1` to run briefs on their `schedule`. |
 | `PORT` | no | `3160` | HTTP port. |
@@ -128,7 +129,8 @@ Templates use `{{ path }}` with `prime.name`, `prime.model`, `input.*`, and `ste
 | `DISCORD_OWNER_USER_ID` | no | none | The only Discord user whose messages the bot acts on. |
 | `DISCORD_GUILD_ID` | no | none | If set, the bot creates a `#<prime>` channel and webhook for each prime in this server. Your messages there approve pending gates (`yes`/`no`) or chat with the prime. If unset, the bot sends DMs and accepts `approve <runId>` / `reject <runId>`. |
 | `DISCORD_CATEGORY_NAME` | no | `Primes` | Category that holds the per-prime channels. |
-| `PI_WEB_PUBLIC_URL` | no | none | pi-web URL used for links in Discord messages. |
+| `PI_WEB_PUBLIC_URL` | no | none | Base UI URL used for links in Discord messages (`<url>/?prime=<prime>&run=<run>`). |
+| `PRIME_UI_URL_TEMPLATE` | no | none | Optional URL template for Discord links (replaces `{prime}` and `{run}`; overrides `PI_WEB_PUBLIC_URL`). |
 
 The bot connects to the Discord gateway with the Message Content intent, so enable that intent for the bot in the Discord developer portal. In guild mode, the bot also needs permission to manage channels and webhooks.
 

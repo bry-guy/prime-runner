@@ -60,6 +60,7 @@ const notifier = createDiscordNotifier({
   guildId: env.DISCORD_GUILD_ID || "",
   categoryName: env.DISCORD_CATEGORY_NAME || "Primes",
   publicUrl: env.PI_WEB_PUBLIC_URL || "",
+  urlTemplate: env.PRIME_UI_URL_TEMPLATE || "",
   primes,
   onDecision: async ({ runId, approved, by, note }) => Boolean(decideFn && await decideFn(runId, approved, { by, note })),
   pendingApprovalForPrime: primeName => store.pendingApprovalForPrime(primeName),

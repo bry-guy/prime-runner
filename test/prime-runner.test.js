@@ -9,7 +9,7 @@ import { createPrimesStore, parseWorkflowSpec } from "../src/primes.js";
 import { assertSafeShellTemplate, evaluateWhen, parseDurationSeconds, renderShellTemplate, renderTemplate, shellQuote } from "../src/template.js";
 import { drainWorkerFollowUps, FOLLOW_UP_WORKFLOW } from "../src/follow-ups.js";
 import { createConsolidationDebouncer, executeWorkflow } from "../src/workflow.js";
-import { createDiscordNotifier, parseApprovalCommand, parsePrimeApprovalReply, splitMessage } from "../src/discord.js";
+import { createDiscordNotifier, formatRunUrl, parseApprovalCommand, parsePrimeApprovalReply, splitMessage } from "../src/discord.js";
 import { createWorkspacedClient } from "../src/workspaced.js";
 import { createApp } from "../src/server.js";
 
@@ -727,4 +727,38 @@ test("workspaced client passes followUpDepth on session create and drains follow
   assert.equal(got.requests.length, 1);
   await ws.ackFollowUps("labrat", { ids: ["req1"], pending: [], refused: [] });
   assert.ok(seen.some(s => s.method === "POST" && s.u.endsWith("/api/follow-ups/ack")));
+});
+
+test("discord run links support PRIME_UI_URL_TEMPLATE and fall back to PI_WEB_PUBLIC_URL", async () => {
+  assert.equal(formatRunUrl({ publicUrl: "https://pi.bry-guy.net/", prime: "labrat", runId: "run_1" }), "https://pi.bry-guy.net/?prime=labrat&run=run_1");
+  assert.equal(
+    formatRunUrl({ urlTemplate: "https://pi-roam.bry-guy.net/primes/{prime}?run={run}", publicUrl: "https://pi.bry-guy.net", prime: "labrat", runId: "run_1" }),
+    "https://pi-roam.bry-guy.net/primes/labrat?run=run_1",
+  );
+  assert.equal(formatRunUrl({ prime: "labrat", runId: "run_1" }), "");
+
+  const sent = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/users/@me/channels")) return new Response(JSON.stringify({ id: "dm_1" }), { status: 200 });
+    if (u.endsWith("/channels/dm_1/messages")) {
+      sent.push(JSON.parse(init.body).content);
+      return new Response(JSON.stringify({ id: "m_1" }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const notifier = createDiscordNotifier({
+    token: "tok",
+    ownerUserId: "u1",
+    publicUrl: "https://pi.bry-guy.net",
+    urlTemplate: "https://pi-roam.bry-guy.net/?prime={prime}&run={run}",
+    fetchImpl,
+    WebSocketImpl: null,
+    log: () => {},
+  });
+  await notifier.sendReport({ prime: "labrat", workflow: "__brief__", runId: "run_99", text: "All green" });
+  await notifier.sendApproval({ prime: "labrat", workflow: "fix", runId: "run_99", stepId: "gate", prompt: "Restart?" });
+  assert.match(sent[0], /<https:\/\/pi-roam\.bry-guy\.net\/\?prime=labrat&run=run_99>/);
+  assert.match(sent[1], /UI: <https:\/\/pi-roam\.bry-guy\.net\/\?prime=labrat&run=run_99>/);
 });
