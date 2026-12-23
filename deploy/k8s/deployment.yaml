@@ -43,6 +43,16 @@ spec:
               value: /etc/prime-runner/primes
             - name: WORKSPACED_URL
               value: http://pi-workspaced.pi-workspaced.svc.cluster.local:3150
+            - name: WORKSPACED_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pi-workspaced-token
+                  key: WORKSPACED_TOKEN
+            - name: PRIME_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: prime-runner-token
+                  key: PRIME_RUNNER_TOKEN
             # Sole scheduler for prime briefs (the pi-agents labrat CronJob is suspended).
             - name: PRIME_RUNNER_SCHEDULES
               value: "1"
