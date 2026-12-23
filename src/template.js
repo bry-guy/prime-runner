@@ -13,6 +13,48 @@ export function lookupPath(scope, dotted) {
   return cur;
 }
 
+const PATH_START_RE = /^\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/;
+
+export function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+export function assertSafeShellTemplate(template) {
+  if (typeof template !== "string") return;
+  let quote = null;
+  for (let i = 0; i < template.length; i++) {
+    const ch = template[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else if (ch === "{" && PATH_START_RE.test(template.slice(i))) {
+        throw new Error("command templates must not wrap {{ ... }} in quotes; interpolated values are shell-quoted automatically");
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < template.length) { i++; continue; }
+      if (ch === '"') quote = null;
+      else if (ch === "{" && PATH_START_RE.test(template.slice(i))) {
+        throw new Error("command templates must not wrap {{ ... }} in quotes; interpolated values are shell-quoted automatically");
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < template.length) { i++; continue; }
+    if (ch === "'" || ch === '"') quote = ch;
+  }
+}
+
+export function renderShellTemplate(value, scope) {
+  if (typeof value !== "string") return value;
+  assertSafeShellTemplate(value);
+  return value.replace(PATH_RE, (_m, key) => {
+    const resolved = lookupPath(scope, key);
+    if (resolved === undefined || resolved === null) return "''";
+    const text = typeof resolved === "object" ? JSON.stringify(resolved) : String(resolved);
+    return shellQuote(text);
+  });
+}
+
 export function renderTemplate(value, scope) {
   if (typeof value === "string") {
     return value.replace(PATH_RE, (_m, key) => {

@@ -1,13 +1,27 @@
 // Read/control HTTP API for prime-runner.
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { renderTemplate } from "./template.js";
 import { WORKFLOW_TASK_NAME } from "./workflow.js";
 
-export function createApp({ primes, absurd, store, workspaced, queueName = "primes" }) {
+function bearerMatches(header, token) {
+  const raw = String(header || "");
+  if (!raw.startsWith("Bearer ")) return false;
+  const given = Buffer.from(raw.slice(7));
+  const want = Buffer.from(token);
+  return given.length === want.length && timingSafeEqual(given, want);
+}
+
+export function createApp({ primes, absurd, store, workspaced, queueName = "primes", token = "" }) {
   const app = new Hono();
 
   app.get("/healthz", c => c.json({ ok: true }));
+  if (token) {
+    app.use("/v1/*", async (c, next) => {
+      if (!bearerMatches(c.req.header("authorization"), token)) return c.json({ error: "unauthorized" }, 401);
+      await next();
+    });
+  }
 
   app.get("/v1/primes", c => {
     const list = Object.values(primes.all()).map(p => ({
@@ -152,15 +166,21 @@ export function createApp({ primes, absurd, store, workspaced, queueName = "prim
     return c.json({ ok: true, runId: c.req.param("id"), stepId: pending.step_id, decision: "rejected" });
   });
 
-  app.post("/v1/runs/:id/cancel", async c => {
-    const run = await store.getRun(c.req.param("id"));
-    if (!run) return c.json({ error: "run_not_found" }, 404);
+  async function cancelRun(runId) {
+    const run = await store.getRun(runId);
+    if (!run) return null;
     await absurd.cancelTask(run.task_id, queueName);
     await store.updateRun(run.run_id, { status: "cancelled", completed: true });
+    return run;
+  }
+
+  app.post("/v1/runs/:id/cancel", async c => {
+    const run = await cancelRun(c.req.param("id"));
+    if (!run) return c.json({ error: "run_not_found" }, 404);
     return c.json({ ok: true, runId: run.run_id });
   });
 
   app.onError((err, c) => c.json({ error: err.code || "internal_error", message: err.message }, err.status || 500));
 
-  return { app, decide, spawnWorkflow };
+  return { app, decide, spawnWorkflow, cancelRun };
 }

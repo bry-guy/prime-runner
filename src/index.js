@@ -4,6 +4,7 @@ import { Absurd } from "absurd-sdk";
 import pg from "pg";
 import { bootstrapDatabase, createRunStore } from "./db.js";
 import { createDiscordNotifier } from "./discord.js";
+import { drainWorkerFollowUps } from "./follow-ups.js";
 import { createPrimesStore } from "./primes.js";
 import { createScheduler } from "./scheduler.js";
 import { createApp } from "./server.js";
@@ -28,7 +29,7 @@ primes.reload();
 const store = createRunStore(pool);
 const workspaced = createWorkspacedClient({
   baseUrl: env.WORKSPACED_URL,
-  token: env.WORKSPACED_TOKEN || "",
+  token: String(env.WORKSPACED_TOKEN || "").trim(),
 });
 const consolidator = createConsolidationDebouncer({
   workspaced,
@@ -37,6 +38,22 @@ const consolidator = createConsolidationDebouncer({
 const absurd = new Absurd({ db: pool, queueName });
 
 let decideFn = null;
+let spawnWorkflowFn = null;
+let cancelRunFn = null;
+
+async function drainFollowUps({ prime, workspace, depth = 0 }) {
+  if (!spawnWorkflowFn || !cancelRunFn) return { drained: 0, scheduled: [], cancelled: [], refused: [] };
+  return drainWorkerFollowUps({
+    prime,
+    workspace,
+    depth,
+    workspaced,
+    store,
+    spawnWorkflow: spawnWorkflowFn,
+    cancelRun: cancelRunFn,
+  });
+}
+
 const notifier = createDiscordNotifier({
   token: env.DISCORD_BOT_TOKEN || "",
   ownerUserId: env.DISCORD_OWNER_USER_ID || "",
@@ -63,15 +80,29 @@ const notifier = createDiscordNotifier({
     if (out.sessionId && out.sessionId !== existingSessionId) {
       await store.setConversation(prime.name, out.sessionId);
     }
+    if (out.workspace) {
+      await drainFollowUps({ prime, workspace: out.workspace, depth: 0 }).catch(err => {
+        console.log(`prime-runner: follow-up drain failed for ${prime.name}: ${err?.message || err}`);
+      });
+    }
     if (prime.memory) consolidator.trigger(prime.name, { model: prime.model });
     return out;
   },
 });
 
-registerWorkflowTask(absurd, { primes, workspaced, store, notifier, consolidator });
+registerWorkflowTask(absurd, { primes, workspaced, store, notifier, consolidator, onFollowUps: drainFollowUps });
 
-const { app, decide, spawnWorkflow } = createApp({ primes, absurd, store, workspaced, queueName });
+const { app, decide, spawnWorkflow, cancelRun } = createApp({
+  primes,
+  absurd,
+  store,
+  workspaced,
+  queueName,
+  token: String(env.PRIME_RUNNER_TOKEN || "").trim(),
+});
 decideFn = decide;
+spawnWorkflowFn = spawnWorkflow;
+cancelRunFn = cancelRun;
 
 const scheduler = createScheduler({
   primes,
