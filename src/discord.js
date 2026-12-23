@@ -41,6 +41,18 @@ export function displayNameOf(prime, fallbackName = "Prime") {
   return name ? name[0].toUpperCase() + name.slice(1) : "Prime";
 }
 
+export function formatRunUrl({ urlTemplate = "", publicUrl = "", prime = "", runId = "" } = {}) {
+  const tpl = String(urlTemplate || "").trim();
+  if (tpl) {
+    return tpl
+      .replaceAll("{prime}", encodeURIComponent(prime))
+      .replaceAll("{run}", encodeURIComponent(runId));
+  }
+  const base = String(publicUrl || "").trim().replace(/\/+$/, "");
+  if (!base) return "";
+  return `${base}/?prime=${encodeURIComponent(prime)}&run=${encodeURIComponent(runId)}`;
+}
+
 function openFence(text) {
   let open = null;
   for (const line of text.split("\n")) {
@@ -80,6 +92,7 @@ export function createDiscordNotifier({
   guildId = "",
   categoryName = "Primes",
   publicUrl = "",
+  urlTemplate = "",
   primes = null,
   onDecision = null,
   pendingApprovalForPrime = null,
@@ -388,7 +401,8 @@ export function createDiscordNotifier({
     syncChannels,
     handleMessage,
     async sendReport({ prime, workflow, runId, text }) {
-      const link = publicUrl ? `\n<${publicUrl.replace(/\/+$/, "")}/?prime=${encodeURIComponent(prime)}&run=${encodeURIComponent(runId)}>` : "";
+      const url = formatRunUrl({ urlTemplate, publicUrl, prime, runId });
+      const link = url ? `\n<${url}>` : "";
       const label = workflow === "__brief__" ? "scheduled check" : workflow === "__follow_up__" ? "follow-up" : workflow;
       const body = guildId
         ? `${text}\n*${label}* · \`${runId}\`${link}`
@@ -396,7 +410,8 @@ export function createDiscordNotifier({
       await sendAsPrime(prime, body);
     },
     async sendApproval({ prime, workflow, runId, stepId, prompt }) {
-      const link = publicUrl ? `\nUI: <${publicUrl.replace(/\/+$/, "")}/?prime=${encodeURIComponent(prime)}&run=${encodeURIComponent(runId)}>` : "";
+      const url = formatRunUrl({ urlTemplate, publicUrl, prime, runId });
+      const link = url ? `\nUI: <${url}>` : "";
       const body = guildId
         ? `**Approval needed** (\`${workflow}\` · step \`${stepId}\`)\n${prompt}\n\n_Reply \`yes\` / \`approve\` or \`no\` / \`reject\` (optional note)._${link}`
         : `**Approval needed: ${prime}/${workflow}** (step \`${stepId}\`, run \`${runId}\`)\n${prompt}\n\nReply \`approve ${runId}\` or \`reject ${runId}\`.${link}`;
