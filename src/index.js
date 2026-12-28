@@ -8,7 +8,7 @@ import { drainWorkerFollowUps } from "./follow-ups.js";
 import { createPrimesStore } from "./primes.js";
 import { createScheduler } from "./scheduler.js";
 import { createApp } from "./server.js";
-import { createConsolidationDebouncer, registerWorkflowTask } from "./workflow.js";
+import { createConsolidationDebouncer, registerWorkflowTask, resolveConsolidateModel } from "./workflow.js";
 import { createWorkspacedClient } from "./workspaced.js";
 
 const env = process.env;
@@ -17,6 +17,7 @@ const host = env.HOST || "0.0.0.0";
 const queueName = env.ABSURD_QUEUE || "primes";
 const primesDir = env.PRIMES_DIR || "/etc/prime-runner/primes";
 const schedulesEnabled = env.PRIME_RUNNER_SCHEDULES === "1";
+const defaultConsolidateModel = String(env.PRIME_CONSOLIDATE_MODEL || "").trim() || null;
 
 if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required");
 if (!env.WORKSPACED_URL) throw new Error("WORKSPACED_URL is required");
@@ -86,12 +87,12 @@ const notifier = createDiscordNotifier({
         console.log(`prime-runner: follow-up drain failed for ${prime.name}: ${err?.message || err}`);
       });
     }
-    if (prime.memory) consolidator.trigger(prime.name, { model: prime.model });
+    if (prime.memory) consolidator.trigger(prime.name, { model: resolveConsolidateModel(prime, { defaultConsolidateModel }) });
     return out;
   },
 });
 
-registerWorkflowTask(absurd, { primes, workspaced, store, notifier, consolidator, onFollowUps: drainFollowUps });
+registerWorkflowTask(absurd, { primes, workspaced, store, notifier, consolidator, onFollowUps: drainFollowUps, defaultConsolidateModel });
 
 const { app, decide, spawnWorkflow, cancelRun } = createApp({
   primes,
@@ -100,6 +101,7 @@ const { app, decide, spawnWorkflow, cancelRun } = createApp({
   workspaced,
   queueName,
   token: String(env.PRIME_RUNNER_TOKEN || "").trim(),
+  defaultConsolidateModel,
 });
 decideFn = decide;
 spawnWorkflowFn = spawnWorkflow;

@@ -762,3 +762,76 @@ test("discord run links support PRIME_UI_URL_TEMPLATE and fall back to PI_WEB_PU
   assert.match(sent[0], /<https:\/\/pi-roam\.bry-guy\.net\/\?prime=labrat&run=run_99>/);
   assert.match(sent[1], /UI: <https:\/\/pi-roam\.bry-guy\.net\/\?prime=labrat&run=run_99>/);
 });
+
+test("consolidate_model precedence resolves step > prime > env default > prime.model", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "prime-runner-consolidate-model-"));
+  try {
+    mkdirSync(path.join(dir, "labrat", "workflows"), { recursive: true });
+    mkdirSync(path.join(dir, "plain"), { recursive: true });
+    writeFileSync(path.join(dir, "labrat", "prime.yaml"), [
+      "name: labrat",
+      "model: anthropic/claude-opus-5-5",
+      "consolidate_model: tier/notary",
+      "memory: true",
+    ].join("\n"));
+    writeFileSync(path.join(dir, "plain", "prime.yaml"), [
+      "name: plain",
+      "model: anthropic/claude-opus-5-5",
+      "memory: true",
+    ].join("\n"));
+    const primes = createPrimesStore(dir);
+    primes.reload();
+    assert.equal(primes.get("labrat").consolidateModel, "tier/notary");
+    assert.equal(primes.get("plain").consolidateModel, null);
+
+    const seenModels = [];
+    const workspaced = {
+      async runAgentTurn() { return { workspace: "w", sessionId: "s", reply: "ok", ok: true }; },
+      async consolidateMemory(name, opts) { seenModels.push([name, opts.model]); return { consolidated: 1 }; },
+    };
+    const store = makeMemoryStore();
+
+    await executeWorkflow(
+      { runId: "run_cm1", prime: "labrat", workflow: "__brief__" },
+      makeMockCtx(),
+      { primes, workspaced, store, defaultConsolidateModel: "tier/subagent" },
+    );
+    await executeWorkflow(
+      { runId: "run_cm2", prime: "plain", workflow: "__brief__" },
+      makeMockCtx(),
+      { primes, workspaced, store, defaultConsolidateModel: "tier/notary" },
+    );
+    await executeWorkflow(
+      { runId: "run_cm3", prime: "plain", workflow: "__brief__" },
+      makeMockCtx(),
+      { primes, workspaced, store },
+    );
+    assert.deepEqual(seenModels, [
+      ["labrat", "tier/notary"],
+      ["plain", "tier/notary"],
+      ["plain", "anthropic/claude-opus-5-5"],
+    ]);
+
+    const { app } = createApp({
+      primes,
+      absurd: {},
+      store,
+      workspaced,
+      defaultConsolidateModel: "tier/notary",
+    });
+    const res1 = await app.request("/v1/primes/plain/consolidate", { method: "POST" });
+    assert.equal(res1.status, 200);
+    const res2 = await app.request("/v1/primes/labrat/consolidate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "google-ai-ultra/gemini-4-hydrogen" }),
+    });
+    assert.equal(res2.status, 200);
+    assert.deepEqual(seenModels.slice(-2), [
+      ["plain", "tier/notary"],
+      ["labrat", "google-ai-ultra/gemini-4-hydrogen"],
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

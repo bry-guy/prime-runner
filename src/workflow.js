@@ -8,6 +8,10 @@ import { evaluateWhen, parseDurationSeconds, renderShellTemplate, renderTemplate
 
 export const WORKFLOW_TASK_NAME = "run-workflow";
 
+export function resolveConsolidateModel(prime, { stepModel = null, defaultConsolidateModel = null } = {}) {
+  return stepModel || prime?.consolidateModel || defaultConsolidateModel || prime?.model || null;
+}
+
 /** Debounces out-of-band memory consolidation triggers per prime. */
 export function createConsolidationDebouncer({ workspaced, delayMs = 30_000, log = console.log } = {}) {
   const timers = new Map();
@@ -60,6 +64,7 @@ export async function executeWorkflow(params, ctx, {
   notifier = null,
   consolidator = null,
   onFollowUps = null,
+  defaultConsolidateModel = null,
   claimTimeoutSec = 180,
 } = {}) {
   const { runId, prime: primeName, workflow: workflowName, input = {}, briefOverride = null } = params;
@@ -139,7 +144,9 @@ export async function executeWorkflow(params, ctx, {
         if (onFollowUps && followUpDepth !== null && out.workspace) {
           await ctx.step(`${step.id}:follow-ups`, () => onFollowUps({ prime, workspace: out.workspace, depth: followUpDepth }));
         }
-        if (prime.memory && step.consolidate === "debounce" && consolidator) consolidator.trigger(prime.name, { model: prime.model });
+        if (prime.memory && step.consolidate === "debounce" && consolidator) {
+          consolidator.trigger(prime.name, { model: resolveConsolidateModel(prime, { stepModel: step.model, defaultConsolidateModel }) });
+        }
         if (!out.ok && step.continueOnError !== true) throw new Error(`agent step ${step.id} failed: ${out.error || "unknown error"}`);
         if (step.notify && notifier && out.reply) {
           await ctx.step(`${step.id}:notify`, () => notifier.sendReport({ prime: prime.name, workflow: spec.name, runId, text: out.reply }));
@@ -255,7 +262,7 @@ export async function executeWorkflow(params, ctx, {
           stepResults[step.id] = { skipped: true, reason: "memory_disabled" };
         } else {
           const out = await ctx.step(step.id, () => withHeartbeat(ctx, claimTimeoutSec, () => workspaced.consolidateMemory(prime.name, {
-            model: step.model || prime.model,
+            model: resolveConsolidateModel(prime, { stepModel: step.model, defaultConsolidateModel }),
           })));
           stepResults[step.id] = out;
         }

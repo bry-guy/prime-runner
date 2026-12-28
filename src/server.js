@@ -2,7 +2,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { renderTemplate } from "./template.js";
-import { WORKFLOW_TASK_NAME } from "./workflow.js";
+import { resolveConsolidateModel, WORKFLOW_TASK_NAME } from "./workflow.js";
 
 function bearerMatches(header, token) {
   const raw = String(header || "");
@@ -12,7 +12,7 @@ function bearerMatches(header, token) {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
-export function createApp({ primes, absurd, store, workspaced, queueName = "primes", token = "" }) {
+export function createApp({ primes, absurd, store, workspaced, queueName = "primes", token = "", defaultConsolidateModel = null }) {
   const app = new Hono();
 
   app.get("/healthz", c => c.json({ ok: true }));
@@ -28,6 +28,7 @@ export function createApp({ primes, absurd, store, workspaced, queueName = "prim
       name: p.name,
       description: p.description,
       model: p.model,
+      consolidateModel: p.consolidateModel,
       schedule: p.schedule,
       timeZone: p.timeZone,
       memory: p.memory,
@@ -72,7 +73,9 @@ export function createApp({ primes, absurd, store, workspaced, queueName = "prim
     if (!prime) return c.json({ error: "prime_not_found" }, 404);
     if (!prime.memory) return c.json({ error: "memory_disabled" }, 400);
     const body = await c.req.json().catch(() => ({}));
-    const result = await workspaced.consolidateMemory(prime.name, { model: body?.model || prime.model });
+    const result = await workspaced.consolidateMemory(prime.name, {
+      model: resolveConsolidateModel(prime, { stepModel: body?.model || null, defaultConsolidateModel }),
+    });
     return c.json({ ok: true, prime: prime.name, result });
   });
 
