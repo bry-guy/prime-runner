@@ -3,6 +3,7 @@ import { serve } from "@hono/node-server";
 import { Absurd } from "absurd-sdk";
 import pg from "pg";
 import { bootstrapDatabase, createRunStore } from "./db.js";
+import { createDirectorStore } from "./director-store.js";
 import { createDiscordNotifier } from "./discord.js";
 import { drainWorkerFollowUps } from "./follow-ups.js";
 import { createPrimesStore } from "./primes.js";
@@ -18,16 +19,18 @@ const queueName = env.ABSURD_QUEUE || "primes";
 const primesDir = env.PRIMES_DIR || "/etc/prime-runner/primes";
 const schedulesEnabled = env.PRIME_RUNNER_SCHEDULES === "1";
 const defaultConsolidateModel = String(env.PRIME_CONSOLIDATE_MODEL || "").trim() || null;
+const directorEnabled = env.PRIME_RUNNER_DIRECTOR === "1";
 
 if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required");
 if (!env.WORKSPACED_URL) throw new Error("WORKSPACED_URL is required");
 
 const pool = new pg.Pool({ connectionString: env.DATABASE_URL, max: 10 });
-await bootstrapDatabase(pool, { queueName });
+await bootstrapDatabase(pool, { queueName, directorEnabled });
 
 const primes = createPrimesStore(primesDir);
 primes.reload();
 const store = createRunStore(pool);
+const directorStore = directorEnabled ? createDirectorStore(pool) : null;
 const workspaced = createWorkspacedClient({
   baseUrl: env.WORKSPACED_URL,
   token: String(env.WORKSPACED_TOKEN || "").trim(),
@@ -102,6 +105,8 @@ const { app, decide, spawnWorkflow, cancelRun } = createApp({
   queueName,
   token: String(env.PRIME_RUNNER_TOKEN || "").trim(),
   defaultConsolidateModel,
+  directorEnabled,
+  directorStore,
 });
 decideFn = decide;
 spawnWorkflowFn = spawnWorkflow;
@@ -126,7 +131,7 @@ syncInterval.unref?.();
 notifier.start();
 const worker = await absurd.startWorker({ concurrency: Number(env.ABSURD_CONCURRENCY || 4), claimTimeout: 180 });
 const server = serve({ fetch: app.fetch, port, hostname: host });
-console.log(`prime-runner listening on ${host}:${port} (primes=${Object.keys(primes.all()).length}, schedules=${schedulesEnabled ? "on" : "off"}, discord=${notifier.enabled ? (env.DISCORD_GUILD_ID ? "guild" : "dm") : "off"})`);
+console.log(`prime-runner listening on ${host}:${port} (primes=${Object.keys(primes.all()).length}, schedules=${schedulesEnabled ? "on" : "off"}, director=${directorEnabled ? "on" : "off"}, discord=${notifier.enabled ? (env.DISCORD_GUILD_ID ? "guild" : "dm") : "off"})`);
 
 async function shutdown() {
   clearInterval(syncInterval);

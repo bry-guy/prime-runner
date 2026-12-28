@@ -6,13 +6,16 @@ import { fileURLToPath } from "node:url";
 
 const SQL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "sql");
 
-export async function bootstrapDatabase(pool, { queueName = "primes", log = console.log } = {}) {
+export async function bootstrapDatabase(pool, { queueName = "primes", directorEnabled = false, log = console.log } = {}) {
   const { rows } = await pool.query("SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'absurd'");
   if (rows.length === 0) {
     log("prime-runner: installing vendored absurd schema (0.5.1)");
     await pool.query(readFileSync(path.join(SQL_DIR, "absurd.sql"), "utf8"));
   }
   await pool.query(readFileSync(path.join(SQL_DIR, "app.sql"), "utf8"));
+  if (directorEnabled) {
+    await pool.query(readFileSync(path.join(SQL_DIR, "director.sql"), "utf8"));
+  }
   await pool.query("SELECT absurd.create_queue($1)", [queueName]);
 }
 
