@@ -77,6 +77,11 @@ function buildPrime(folderName, { primeYamlText, briefText = "", workflowFiles =
     avatarUrl: typeof raw.avatarUrl === "string" && raw.avatarUrl.trim() ? raw.avatarUrl.trim() : null,
     description: typeof raw.description === "string" ? raw.description : "",
     model: typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : null,
+    consolidateModel: typeof raw.consolidate_model === "string" && raw.consolidate_model.trim()
+      ? raw.consolidate_model.trim()
+      : typeof raw.consolidateModel === "string" && raw.consolidateModel.trim()
+        ? raw.consolidateModel.trim()
+        : null,
     schedule: typeof raw.schedule === "string" && raw.schedule.trim() ? raw.schedule.trim() : null,
     timeZone: typeof raw.timeZone === "string" && raw.timeZone.trim() ? raw.timeZone.trim() : "UTC",
     grant: typeof raw.grantName === "string" && raw.grantName.trim() ? raw.grantName.trim() : name,
