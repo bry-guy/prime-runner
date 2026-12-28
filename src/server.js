@@ -1,6 +1,7 @@
 // Read/control HTTP API for prime-runner.
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
+import { registerDirectorRoutes } from "./director.js";
 import { renderTemplate } from "./template.js";
 import { resolveConsolidateModel, WORKFLOW_TASK_NAME } from "./workflow.js";
 
@@ -12,7 +13,7 @@ function bearerMatches(header, token) {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
-export function createApp({ primes, absurd, store, workspaced, queueName = "primes", token = "", defaultConsolidateModel = null }) {
+export function createApp({ primes, absurd, store, workspaced, queueName = "primes", token = "", defaultConsolidateModel = null, directorEnabled = false, directorStore = null }) {
   const app = new Hono();
 
   app.get("/healthz", c => c.json({ ok: true }));
@@ -182,6 +183,10 @@ export function createApp({ primes, absurd, store, workspaced, queueName = "prim
     if (!run) return c.json({ error: "run_not_found" }, 404);
     return c.json({ ok: true, runId: run.run_id });
   });
+
+  if (directorEnabled && directorStore) {
+    registerDirectorRoutes(app, { directorStore, decide });
+  }
 
   app.onError((err, c) => c.json({ error: err.code || "internal_error", message: err.message }, err.status || 500));
 

@@ -5,6 +5,9 @@
   "license": "MIT",
   "type": "module",
   "private": true,
+  "bin": {
+    "director": "./bin/director.js"
+  },
   "engines": {
     "node": ">=22.18"
   },
