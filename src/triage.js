@@ -11,6 +11,8 @@ export const DEFAULT_MIN_IDLE_MS = 3 * 60_000;
 export const DEFAULT_MAX_BATCH = 5;
 export const DEFAULT_MAX_DAILY_RUNS = 40;
 export const DEFAULT_MAX_TRIAGE_BYTES = 24_000;
+export const DEFAULT_BACKOFF_SCHEDULE_MS = [10 * 60_000, 20 * 60_000, 40 * 60_000, 60 * 60_000];
+export const DEFAULT_PENDING_TIMEOUT_MS = 15 * 60_000;
 export const DEFAULT_STATE_PATH = path.join(os.homedir(), ".local", "state", "prime-runner", "triage-state.json");
 export const DEFAULT_DISMISSED_PATH = path.join(os.homedir(), ".local", "state", "prime-runner", "herdr-dismissed.json");
 
@@ -87,12 +89,116 @@ export function saveJsonFile(filePath, data) {
 }
 
 export function loadTriageState(statePath = DEFAULT_STATE_PATH) {
-  const s = loadJsonFile(statePath, { seen: {}, dailyRuns: {}, autoDms: {} });
+  const s = loadJsonFile(statePath, { seen: {}, dailyRuns: {}, autoDms: {}, backoff: null, pendingRun: null });
   return {
     seen: s.seen && typeof s.seen === "object" ? s.seen : {},
     dailyRuns: s.dailyRuns && typeof s.dailyRuns === "object" ? s.dailyRuns : {},
     autoDms: s.autoDms && typeof s.autoDms === "object" ? s.autoDms : {},
+    backoff: s.backoff && typeof s.backoff === "object" ? s.backoff : null,
+    pendingRun: s.pendingRun && typeof s.pendingRun === "object" ? s.pendingRun : null,
   };
+}
+
+export function getTriageBackoff(state, nowMs = Date.now()) {
+  const b = state?.backoff;
+  const failures = Number(b?.failures || 0);
+  const nextRetryMs = Number(b?.nextRetryMs || 0);
+  if (!failures || !nextRetryMs || nextRetryMs <= nowMs) {
+    return { active: false, failures, remainingMs: 0, nextRetryAt: null, lastError: b?.lastError || null };
+  }
+  return {
+    active: true,
+    failures,
+    remainingMs: nextRetryMs - nowMs,
+    nextRetryAt: new Date(nextRetryMs).toISOString(),
+    lastError: b.lastError || null,
+  };
+}
+
+export function recordTriageFailure({
+  state,
+  error = "",
+  nowMs = Date.now(),
+  scheduleMs = DEFAULT_BACKOFF_SCHEDULE_MS,
+} = {}) {
+  const failures = Number(state.backoff?.failures || 0) + 1;
+  const steps = Array.isArray(scheduleMs) && scheduleMs.length ? scheduleMs : DEFAULT_BACKOFF_SCHEDULE_MS;
+  const delayMs = Number(steps[Math.min(failures - 1, steps.length - 1)]) || DEFAULT_BACKOFF_SCHEDULE_MS[0];
+  const nextRetryMs = nowMs + delayMs;
+  state.backoff = {
+    failures,
+    delayMs,
+    nextRetryMs,
+    nextRetryAt: new Date(nextRetryMs).toISOString(),
+    lastFailedAt: new Date(nowMs).toISOString(),
+    lastError: redactText(String(error || ""), 200),
+  };
+  return state.backoff;
+}
+
+export function clearTriageFailure({ state } = {}) {
+  if (state && typeof state === "object") state.backoff = null;
+}
+
+export function setPendingTriageRun({ state, runId, prime = "secretary", candidates = [], nowMs = Date.now() } = {}) {
+  if (!state || !runId) return;
+  state.pendingRun = {
+    runId: String(runId),
+    prime: String(prime),
+    triggeredAt: new Date(nowMs).toISOString(),
+    triggeredAtMs: nowMs,
+    candidates: candidates
+      .filter(c => c?.sessionId && c?.stateKey)
+      .map(c => ({ sessionId: c.sessionId, stateKey: c.stateKey })),
+  };
+}
+
+function unmarkFailedCandidates(state, candidates = []) {
+  if (!state?.seen) return;
+  for (const c of candidates) {
+    if (c?.sessionId && state.seen[c.sessionId]?.key === c.stateKey) {
+      delete state.seen[c.sessionId];
+    }
+  }
+}
+
+export function reconcilePendingTriageRun({
+  state,
+  runs = [],
+  runsFetchedOk = true,
+  nowMs = Date.now(),
+  pendingTimeoutMs = DEFAULT_PENDING_TIMEOUT_MS,
+  scheduleMs = DEFAULT_BACKOFF_SCHEDULE_MS,
+} = {}) {
+  const pending = state?.pendingRun;
+  if (!pending?.runId) return { status: "none", changed: false };
+  if (!runsFetchedOk) return { status: "unknown", runId: pending.runId, changed: false };
+
+  const run = runs.find(r => r?.run_id === pending.runId);
+  const ageMs = nowMs - Number(pending.triggeredAtMs || 0);
+  if (!run) {
+    if (ageMs < pendingTimeoutMs) return { status: "in_progress", runId: pending.runId, changed: false };
+    state.pendingRun = null;
+    return { status: "missing", runId: pending.runId, changed: true };
+  }
+
+  if (["queued", "running", "pending"].includes(run.status)) {
+    return { status: "in_progress", runId: run.run_id, changed: false };
+  }
+
+  const step = run.steps?.triage;
+  const succeeded = run.status === "completed" && step?.ok !== false && String(step?.reply || "").trim().length > 0;
+  if (succeeded) {
+    clearTriageFailure({ state });
+    state.pendingRun = null;
+    return { status: "succeeded", runId: run.run_id, changed: true };
+  }
+
+  unmarkFailedCandidates(state, pending.candidates);
+  const reason = run.error || step?.error || (run.status === "completed" ? "empty triage reply" : `run_${run.status}`);
+  const backoff = recordTriageFailure({ state, error: reason, nowMs, scheduleMs });
+  state.pendingRun = null;
+  return { status: "failed", runId: run.run_id, reason, backoff, changed: true };
 }
 
 export function canAutoDM({ state, sessionId, turnId, lastUserTs = null, maxPerSession = 2 } = {}) {
@@ -185,6 +291,13 @@ export function selectTriageCandidates({
   const runsToday = Number(state.dailyRuns?.[day] || 0);
   if (!force && runsToday >= maxDailyRuns) {
     return { skippedReason: "daily_run_cap_reached", runsToday, maxDailyRuns, candidates: [], skippedCount: 0 };
+  }
+  if (!force && state.pendingRun?.runId) {
+    return { skippedReason: "run_in_progress", runsToday, maxDailyRuns, candidates: [], skippedCount: 0, pendingRunId: state.pendingRun.runId };
+  }
+  const backoff = getTriageBackoff(state, nowMs);
+  if (!force && backoff.active) {
+    return { skippedReason: "failure_backoff", runsToday, maxDailyRuns, candidates: [], skippedCount: 0, backoff };
   }
 
   const memBySession = new Map(memSessions.map(m => [m.sessionId, m]));

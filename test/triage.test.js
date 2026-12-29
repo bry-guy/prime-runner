@@ -4,12 +4,18 @@ import {
   buildTriageBatchPayload,
   canAutoDM,
   checkHardEscalate,
+  clearTriageFailure,
   computeHerdrEscalations,
+  DEFAULT_BACKOFF_SCHEDULE_MS,
   extractSessionIdFromPaneValue,
+  getTriageBackoff,
   markTriaged,
+  reconcilePendingTriageRun,
   recordAutoDM,
+  recordTriageFailure,
   redactTail,
   selectTriageCandidates,
+  setPendingTriageRun,
   triggerSecretaryTriage,
 } from "../src/triage.js";
 
@@ -148,4 +154,97 @@ test("Herdr exact-UUID matching ignores cwd/ambiguous panes and respects dismiss
   assert.deepEqual(setPanes.map(p => p.paneId), ["w2:p3"]);
   // w2:p5 was dismissed for t-dismissed and w2:p6 has no session -> both cleared
   assert.deepEqual(clearPanes.map(p => p.paneId).sort(), ["w2:p5", "w2:p6"]);
+});
+
+test("failure backoff escalates 10m -> 20m -> 40m -> 60m cap, blocks selection until expiry, honors --force, and clears on recovery", () => {
+  const t0 = Date.parse("2026-12-29T12:00:00Z");
+  const state = { seen: {}, dailyRuns: {}, autoDms: {}, backoff: null, pendingRun: null };
+  const inbox = {
+    needsYou: [
+      { category: "session_waiting", sessionId: "s1", host: "mac", repo: "pi-web", updatedAtMs: t0 - 10_000, summary: "Merge #127?" },
+    ],
+  };
+
+  assert.equal(getTriageBackoff(state, t0).active, false);
+
+  const expectedDelays = [...DEFAULT_BACKOFF_SCHEDULE_MS, DEFAULT_BACKOFF_SCHEDULE_MS.at(-1)];
+  let now = t0;
+  for (let i = 0; i < expectedDelays.length; i++) {
+    const b = recordTriageFailure({ state, error: `Bearer secret123456 429 attempt ${i + 1}`, nowMs: now });
+    assert.equal(b.failures, i + 1);
+    assert.equal(b.delayMs, expectedDelays[i]);
+    assert.doesNotMatch(b.lastError, /secret123456/);
+    assert.match(b.lastError, /\[REDACTED\]/);
+
+    const skipped = selectTriageCandidates({ inbox, state, nowMs: now + expectedDelays[i] - 1000 });
+    assert.equal(skipped.skippedReason, "failure_backoff");
+    assert.equal(skipped.backoff.failures, i + 1);
+    assert.equal(skipped.backoff.remainingMs, 1000);
+
+    const forced = selectTriageCandidates({ inbox, state, nowMs: now + 1000, force: true });
+    assert.equal(forced.skippedReason, null);
+    assert.equal(forced.candidates.length, 1);
+
+    const ready = selectTriageCandidates({ inbox, state, nowMs: now + expectedDelays[i] });
+    assert.equal(ready.skippedReason, null);
+    assert.equal(ready.candidates.length, 1);
+
+    now += expectedDelays[i];
+  }
+
+  clearTriageFailure({ state });
+  assert.equal(getTriageBackoff(state, now).active, false);
+  assert.equal(recordTriageFailure({ state, error: "transient", nowMs: now }).failures, 1);
+});
+
+test("reconcilePendingTriageRun prevents overlap, backs off and unmarks candidates on empty/failed runs, and clears on reply", () => {
+  const t0 = Date.parse("2026-12-29T12:00:00Z");
+  const state = { seen: {}, dailyRuns: {}, autoDms: {}, backoff: null, pendingRun: null };
+  const inbox = {
+    needsYou: [
+      { category: "session_waiting", sessionId: "s1", host: "mac", repo: "pi-web", updatedAtMs: t0 - 10_000, summary: "Merge #127?" },
+    ],
+  };
+
+  const first = selectTriageCandidates({ inbox, state, nowMs: t0 });
+  assert.equal(first.candidates.length, 1);
+  markTriaged({ state, candidates: first.candidates, nowMs: t0 });
+  setPendingTriageRun({ state, runId: "run_1", candidates: first.candidates, nowMs: t0 });
+
+  // While still running, selection skips with run_in_progress
+  const running = reconcilePendingTriageRun({ state, runs: [{ run_id: "run_1", status: "running" }], nowMs: t0 + 60_000 });
+  assert.equal(running.status, "in_progress");
+  assert.equal(selectTriageCandidates({ inbox, state, nowMs: t0 + 60_000 }).skippedReason, "run_in_progress");
+
+  // Completed with empty reply (e.g. upstream 429) triggers backoff and unmarks the candidate for retry
+  const empty = reconcilePendingTriageRun({
+    state,
+    runs: [{ run_id: "run_1", status: "completed", steps: { triage: { ok: true, reply: "" } } }],
+    nowMs: t0 + 120_000,
+  });
+  assert.equal(empty.status, "failed");
+  assert.equal(empty.reason, "empty triage reply");
+  assert.equal(state.pendingRun, null);
+  assert.equal(state.seen.s1, undefined);
+  assert.equal(selectTriageCandidates({ inbox, state, nowMs: t0 + 180_000 }).skippedReason, "failure_backoff");
+
+  // Once backoff expires, candidate is eligible again
+  const retryAt = state.backoff.nextRetryMs;
+  const retry = selectTriageCandidates({ inbox, state, nowMs: retryAt });
+  assert.equal(retry.skippedReason, null);
+  assert.equal(retry.candidates.length, 1);
+  markTriaged({ state, candidates: retry.candidates, nowMs: retryAt });
+  setPendingTriageRun({ state, runId: "run_2", candidates: retry.candidates, nowMs: retryAt });
+
+  // Completed with real reply clears backoff and keeps candidate marked seen
+  const ok = reconcilePendingTriageRun({
+    state,
+    runs: [{ run_id: "run_2", status: "completed", steps: { triage: { ok: true, reply: "ESCALATE TO BRYAN..." } } }],
+    nowMs: retryAt + 60_000,
+  });
+  assert.equal(ok.status, "succeeded");
+  assert.equal(state.backoff, null);
+  assert.equal(state.pendingRun, null);
+  assert.ok(state.seen.s1);
+  assert.equal(selectTriageCandidates({ inbox, state, nowMs: retryAt + 60_000 }).skippedReason, "no_new_eligible_sessions");
 });

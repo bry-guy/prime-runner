@@ -25,6 +25,7 @@ import {
 } from "../src/inbox.js";
 import {
   buildTriageBatchPayload,
+  clearTriageFailure,
   computeHerdrEscalations,
   countTriageRun,
   DEFAULT_DISMISSED_PATH,
@@ -35,8 +36,11 @@ import {
   loadTriageState,
   markTriaged,
   parseMinIdleMs,
+  reconcilePendingTriageRun,
+  recordTriageFailure,
   saveJsonFile,
   selectTriageCandidates,
+  setPendingTriageRun,
   triggerSecretaryTriage,
 } from "../src/triage.js";
 
@@ -107,6 +111,7 @@ async function loadAllSources({ env, sinceMs }) {
   return {
     inbox,
     asks: pr.asks,
+    runs: pr.runs,
     memSessions: mem.sessions,
     sources: {
       primeRunner: { ok: pr.ok, source: pr.source, error: pr.error },
@@ -123,6 +128,17 @@ async function handleTriage({ env, flags }) {
   await runTriage({ env, flags, mode });
 }
 
+function formatSkippedTriage(selection) {
+  if (selection.skippedReason === "failure_backoff" && selection.backoff) {
+    const retryMins = Math.ceil(selection.backoff.remainingMs / 60_000);
+    return `${selection.skippedReason}; failures=${selection.backoff.failures}, retryIn=${retryMins}m, nextRetryAt=${selection.backoff.nextRetryAt}, runsToday=${selection.runsToday}/${selection.maxDailyRuns}`;
+  }
+  if (selection.skippedReason === "run_in_progress" && selection.pendingRunId) {
+    return `${selection.skippedReason}; runId=${selection.pendingRunId}, runsToday=${selection.runsToday}/${selection.maxDailyRuns}`;
+  }
+  return `${selection.skippedReason}; runsToday=${selection.runsToday}/${selection.maxDailyRuns}, unchanged=${selection.skippedCount}`;
+}
+
 async function runTriage({ env, flags, mode }) {
   const sinceMs = parseSinceMs(flags.since);
   const minIdleMs = parseMinIdleMs(flags["min-idle"]);
@@ -133,8 +149,14 @@ async function runTriage({ env, flags, mode }) {
   const force = Boolean(flags.force);
   const dryRun = Boolean(flags["dry-run"]);
 
-  const { inbox, memSessions } = await loadAllSources({ env, sinceMs });
+  const { inbox, runs, memSessions, sources } = await loadAllSources({ env, sinceMs });
   const state = loadTriageState(statePath);
+  const reconciled = reconcilePendingTriageRun({
+    state,
+    runs,
+    runsFetchedOk: sources.primeRunner.ok,
+  });
+  if (!dryRun && reconciled.changed) saveJsonFile(statePath, state);
   const selection = selectTriageCandidates({
     inbox,
     memSessions,
@@ -153,8 +175,10 @@ async function runTriage({ env, flags, mode }) {
       runsToday: selection.runsToday,
       maxDailyRuns: selection.maxDailyRuns,
       skippedSeen: selection.skippedCount,
+      ...(selection.backoff ? { backoff: selection.backoff } : {}),
+      ...(selection.pendingRunId ? { pendingRunId: selection.pendingRunId } : {}),
     };
-    console.log(flags.json ? JSON.stringify(out, null, 2) : `triage: skipped (${selection.skippedReason}; runsToday=${selection.runsToday}/${selection.maxDailyRuns}, unchanged=${selection.skippedCount})`);
+    console.log(flags.json ? JSON.stringify(out, null, 2) : `triage: skipped (${formatSkippedTriage(selection)})`);
     return;
   }
 
@@ -196,22 +220,39 @@ async function runTriage({ env, flags, mode }) {
     return;
   }
 
-  const res = await triggerSecretaryTriage({
-    prime,
-    mode,
-    payload,
-    primeRunnerUrl: env.PRIME_RUNNER_URL || "",
-    primeRunnerToken: env.PRIME_RUNNER_TOKEN || "",
-    piWebUrl: env.PI_WEB_URL ?? "https://pi.bry-guy.net",
-  });
-  if (!res.ok) {
-    console.error(`triage trigger failed (${res.status}): ${JSON.stringify(res.body)}`);
+  const failTrigger = (message) => {
+    const b = recordTriageFailure({ state, error: message });
+    saveJsonFile(statePath, state);
+    console.error(`${message} (failure #${b.failures}; backing off ${Math.round(b.delayMs / 60_000)}m until ${b.nextRetryAt})`);
     process.exitCode = 1;
+  };
+
+  let res;
+  try {
+    res = await triggerSecretaryTriage({
+      prime,
+      mode,
+      payload,
+      primeRunnerUrl: env.PRIME_RUNNER_URL || "",
+      primeRunnerToken: env.PRIME_RUNNER_TOKEN || "",
+      piWebUrl: env.PI_WEB_URL ?? "https://pi.bry-guy.net",
+    });
+  } catch (err) {
+    failTrigger(`triage trigger failed: ${err?.message || err}`);
+    return;
+  }
+  if (!res.ok) {
+    failTrigger(`triage trigger failed (${res.status}): ${JSON.stringify(res.body)}`);
     return;
   }
 
   countTriageRun({ state });
   markTriaged({ state, candidates: selection.candidates });
+  if (res.body?.runId) {
+    setPendingTriageRun({ state, runId: res.body.runId, prime, candidates: selection.candidates });
+  } else {
+    clearTriageFailure({ state });
+  }
   saveJsonFile(statePath, state);
   const out = {
     ok: true,
