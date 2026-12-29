@@ -8,8 +8,8 @@ import { TimeoutError } from "absurd-sdk";
 import { createPrimesStore, parseWorkflowSpec } from "../src/primes.js";
 import { assertSafeShellTemplate, evaluateWhen, parseDurationSeconds, renderShellTemplate, renderTemplate, shellQuote } from "../src/template.js";
 import { drainWorkerFollowUps, FOLLOW_UP_WORKFLOW } from "../src/follow-ups.js";
-import { createConsolidationDebouncer, executeWorkflow } from "../src/workflow.js";
-import { createDiscordNotifier, formatRunUrl, parseApprovalCommand, parsePrimeApprovalReply, splitMessage } from "../src/discord.js";
+import { createConsolidationDebouncer, executeWorkflow, stripMachineJsonBlocks } from "../src/workflow.js";
+import { createDiscordNotifier, formatRunUrl, parseApprovalCommand, parsePrimeApprovalReply, splitMessage, truncateDiscordReport } from "../src/discord.js";
 import { createWorkspacedClient } from "../src/workspaced.js";
 import { createApp } from "../src/server.js";
 
@@ -834,4 +834,101 @@ test("consolidate_model precedence resolves step > prime > env default > prime.m
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("stripMachineJsonBlocks strips secretary decisions JSON and keeps normal code blocks", () => {
+  const reply = [
+    "Needs you:",
+    "- pi-web: merge #132?",
+    "",
+    "```json",
+    '{"decisions":[{"sessionId":"s1","action":"escalate","reason":"deploys"}]}',
+    "```",
+  ].join("\n");
+  assert.equal(stripMachineJsonBlocks(reply), "Needs you:\n- pi-web: merge #132?");
+
+  const withCode = "Summary:\n```json\n{\"status\":\"ok\"}\n```";
+  assert.equal(stripMachineJsonBlocks(withCode), withCode);
+});
+
+test("notify workflow posts cleaned report to prime conversation and Discord while keeping raw JSON in run steps", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "prime-runner-sec-note-"));
+  try {
+    mkdirSync(path.join(dir, "secretary", "workflows"), { recursive: true });
+    writeFileSync(path.join(dir, "secretary", "prime.yaml"), "name: secretary\nmodel: tier/main\nmemory: false\n");
+    writeFileSync(path.join(dir, "secretary", "workflows", "triage.yaml"), [
+      "name: triage",
+      "steps:",
+      "  - id: triage",
+      "    type: agent",
+      "    notify: true",
+      "    prompt: Triage inbox.",
+    ].join("\n"));
+
+    const primes = createPrimesStore(dir);
+    primes.reload();
+    const rawReply = "Needs you:\n- pi-web: merge #132?\n\n```json\n{\"decisions\":[{\"sessionId\":\"s1\",\"action\":\"escalate\"}]}\n```";
+    const notes = [];
+    const discordReports = [];
+    const conversations = new Map();
+    const store = {
+      ...makeMemoryStore(),
+      async getConversation(p) { return conversations.get(p) || null; },
+      async setConversation(p, id) { conversations.set(p, id); },
+    };
+    const workspaced = {
+      async runAgentTurn() { return { workspace: "secretary", sessionId: "run-s1", reply: rawReply, ok: true }; },
+      async postConversationNote(args) { notes.push(args); return { workspace: "secretary", sessionId: "conv-sec-1" }; },
+    };
+    const notifier = {
+      async sendReport(rep) { discordReports.push(rep); },
+      async sendApproval() {},
+    };
+
+    const result = await executeWorkflow(
+      { runId: "run_t1", prime: "secretary", workflow: "triage" },
+      makeMockCtx(),
+      { primes, workspaced, store, notifier },
+    );
+    assert.equal(result.steps.triage.reply, rawReply);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].text, "Needs you:\n- pi-web: merge #132?");
+    assert.equal(conversations.get("secretary"), "conv-sec-1");
+    assert.equal(discordReports.length, 1);
+    assert.equal(discordReports[0].text, "Needs you:\n- pi-web: merge #132?");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspaced postConversationNote posts to /api/sessions/:id/note and discord truncates long reports", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    calls.push({ method: init.method || "GET", url: u, body: init.body ? JSON.parse(init.body) : null });
+    if (u.endsWith("/v1/workspaces")) return new Response(JSON.stringify({ workspaces: [{ name: "secretary", repository: "project:secretary", grant: "secretary", provider: "openshell" }] }), { status: 200 });
+    if (u.endsWith("/wake") || u.endsWith("/api/health")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    if (u.endsWith("/api/sessions/conv_1/transcript")) return new Response(JSON.stringify({ records: [] }), { status: 200 });
+    if (u.endsWith("/api/sessions/conv_1/note")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  };
+  const ws = createWorkspacedClient({ baseUrl: "http://ws.test", fetchImpl });
+  const res = await ws.postConversationNote({
+    project: "secretary",
+    grant: "secretary",
+    agent: "secretary",
+    existingSessionId: "conv_1",
+    text: "Needs you:\n- pi-web",
+    details: { workflow: "triage", runId: "run_1" },
+  });
+  assert.deepEqual(res, { workspace: "secretary", sessionId: "conv_1" });
+  const noteCall = calls.find(c => c.url.endsWith("/api/sessions/conv_1/note"));
+  assert.ok(noteCall);
+  assert.equal(noteCall.method, "POST");
+  assert.deepEqual(noteCall.body, { text: "Needs you:\n- pi-web", details: { workflow: "triage", runId: "run_1" } });
+
+  const longText = Array.from({ length: 30 }, (_, i) => `- item ${i + 1}: waiting on a decision about something long enough to fill a line`).join("\n");
+  const short = truncateDiscordReport(longText, 300, { hasUrl: true });
+  assert.ok(short.length <= 300);
+  assert.ok(short.endsWith("… (full report in pi-web)"));
 });

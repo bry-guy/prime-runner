@@ -8,6 +8,19 @@ import { evaluateWhen, parseDurationSeconds, renderShellTemplate, renderTemplate
 
 export const WORKFLOW_TASK_NAME = "run-workflow";
 
+/** Removes trailing machine-only JSON decision fences (e.g. secretary/triage) before human delivery. */
+export function stripMachineJsonBlocks(text) {
+  const src = String(text || "");
+  const cleaned = src.replace(/```json\s*\n([\s\S]*?)```/g, (full, body) => {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.decisions)) return "";
+    } catch { /* keep non-decision or malformed blocks */ }
+    return full;
+  });
+  return cleaned.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function resolveConsolidateModel(prime, { stepModel = null, defaultConsolidateModel = null } = {}) {
   return stepModel || prime?.consolidateModel || defaultConsolidateModel || prime?.model || null;
 }
@@ -66,6 +79,7 @@ export async function executeWorkflow(params, ctx, {
   onFollowUps = null,
   defaultConsolidateModel = null,
   claimTimeoutSec = 180,
+  log = console.log,
 } = {}) {
   const { runId, prime: primeName, workflow: workflowName, input = {}, briefOverride = null } = params;
   const prime = primes.get(primeName);
@@ -99,6 +113,40 @@ export async function executeWorkflow(params, ctx, {
 
   const stepResults = {};
   const scope = () => ({ prime: { name: prime.name, model: prime.model }, input, steps: stepResults });
+
+  async function postToConversation({ workflow, text, runSessionId = null }) {
+    if (typeof workspaced?.postConversationNote !== "function") return null;
+    try {
+      const existingSessionId = store?.getConversation ? await store.getConversation(prime.name) : null;
+      const out = await workspaced.postConversationNote({
+        project: prime.name,
+        grant: prime.grant,
+        agent: prime.name,
+        model: prime.model,
+        existingSessionId,
+        text,
+        details: { workflow, runId, ...(runSessionId ? { runSessionId } : {}) },
+      });
+      if (out?.sessionId && out.sessionId !== existingSessionId && store?.setConversation) {
+        await store.setConversation(prime.name, out.sessionId);
+      }
+      return out;
+    } catch (err) {
+      log(`prime-runner: could not post ${prime.name}/${workflow} report to conversation: ${err?.message || err}`);
+      return null;
+    }
+  }
+
+  async function deliverReport({ stepKey, notifyStepKey = `${stepKey}:notify`, workflow, text, runSessionId = null }) {
+    const humanText = stripMachineJsonBlocks(text);
+    if (!humanText) return;
+    if (typeof workspaced?.postConversationNote === "function") {
+      await ctx.step(`${stepKey}:conversation`, () => postToConversation({ workflow, text: humanText, runSessionId }));
+    }
+    if (notifier) {
+      await ctx.step(notifyStepKey, () => notifier.sendReport({ prime: prime.name, workflow, runId, text: humanText }));
+    }
+  }
 
   await store?.updateRun(runId, { status: "running" });
 
@@ -148,8 +196,8 @@ export async function executeWorkflow(params, ctx, {
           consolidator.trigger(prime.name, { model: resolveConsolidateModel(prime, { stepModel: step.model, defaultConsolidateModel }) });
         }
         if (!out.ok && step.continueOnError !== true) throw new Error(`agent step ${step.id} failed: ${out.error || "unknown error"}`);
-        if (step.notify && notifier && out.reply) {
-          await ctx.step(`${step.id}:notify`, () => notifier.sendReport({ prime: prime.name, workflow: spec.name, runId, text: out.reply }));
+        if (step.notify && out.reply) {
+          await deliverReport({ stepKey: step.id, workflow: spec.name, text: out.reply, runSessionId: out.sessionId || null });
         }
       } else if (step.type === "role") {
         if (!prime.roles.includes(step.role)) {
@@ -188,6 +236,7 @@ export async function executeWorkflow(params, ctx, {
             options: Array.isArray(step.options) ? step.options : null,
           });
           await store?.updateRun(runId, { status: "waiting_approval", steps: stepResults });
+          await postToConversation({ workflow: spec.name, text: `**Approval needed** (\`${spec.name}\` · step \`${step.id}\`)\n${prompt}` });
           if (notifier) await notifier.sendApproval({ prime: prime.name, workflow: spec.name, runId, stepId: step.id, prompt });
           return { eventName };
         });
@@ -285,13 +334,14 @@ export async function executeWorkflow(params, ctx, {
 
     const summary = { status: "completed", steps: stepResults };
     await store?.updateRun(runId, { status: "completed", steps: stepResults, result: summary, completed: true });
-    if (spec.name === "__brief__" && notifier && stepResults.brief?.reply) {
-      await ctx.step("brief:report", () => notifier.sendReport({
-        prime: prime.name,
+    if (spec.name === "__brief__" && stepResults.brief?.reply) {
+      await deliverReport({
+        stepKey: "brief",
+        notifyStepKey: "brief:report",
         workflow: "brief",
-        runId,
         text: stepResults.brief.reply,
-      }));
+        runSessionId: stepResults.brief.sessionId || null,
+      });
     }
     return summary;
   } catch (error) {
