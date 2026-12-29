@@ -55,6 +55,7 @@ import {
   fetchLiveSession,
   gateDecision,
   parseDecisions,
+  parseDeployMergeOk,
   quotaResetAt,
   readReceipts,
   waitForRun,
@@ -100,7 +101,7 @@ function usage() {
     "  MEM_DB                                          Read-only mem.db path (default: ~/.local/share/mem/mem.db)",
     "  INBOX_STATE_FILE                                Dedupe/daily-cap state JSON path",
     "  INBOX_MAX_DAILY_DMS                             Daily secretary DM ceiling (default: 20)",
-    "  INBOX_DEPLOY_MERGE_OK                           Comma-separated owner/repo list whose merges may deploy without Bryan",
+    "  INBOX_DEPLOY_MERGE_OK                           Comma-separated owner/repo list whose merges may deploy without Bryan (default: bry-guy/pi-web,bry-guy/pi-sync,bry-guy/prime-runner)",
     "  INBOX_MAX_DAILY_RUNS                            Daily triage run ceiling (default: 40)",
   ].join("\n"));
 }
@@ -169,7 +170,7 @@ async function applyDecision({ env, flags, state, statePath, decision, candidate
       live,
       state,
       maxDailyDms: Number(env.INBOX_MAX_DAILY_DMS || DEFAULT_MAX_DAILY_DMS),
-      deployOk: new Set(String(env.INBOX_DEPLOY_MERGE_OK || "").split(",").map(s => s.trim()).filter(Boolean)),
+      deployOk: parseDeployMergeOk(env.INBOX_DEPLOY_MERGE_OK),
     });
   } catch (err) {
     gate = { send: false, reasons: [`check_failed: ${err?.message || err}`.slice(0, 200)] };

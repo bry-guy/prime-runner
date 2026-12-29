@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { acquireLock, askContext, gateDecision, parseDecisions, prBlockers, quotaResetAt, resolvePr } from "../src/secretary-dm.js";
+import { acquireLock, askContext, gateDecision, parseDecisions, parseDeployMergeOk, prBlockers, quotaResetAt, resolvePr } from "../src/secretary-dm.js";
 
 const NOW = Date.parse("2026-12-29T09:00:00Z");
 const ASK = "Say the word and I'll merge PR #12.";
@@ -37,6 +37,10 @@ test("merge is blocked by each unsafe PR property", () => {
   assert.deepEqual(b({ mergeStateStatus: "DIRTY" }), ["pr_not_clean"]);
   assert.deepEqual(b({}, "bry-guy/pi-web"), ["deploys_on_merge"]);
   assert.deepEqual(b({}, "bry-guy/pi-web", new Set(["bry-guy/pi-web"])), []);
+  const def = parseDeployMergeOk(undefined);
+  for (const ok of ["bry-guy/pi-web", "bry-guy/pi-sync", "bry-guy/prime-runner"]) assert.deepEqual(b({}, ok, def), []);
+  for (const blocked of ["bry-guy/infra", "bry-guy/switchboard", "bry-guy/library"]) assert.deepEqual(b({}, blocked, def), ["deploys_on_merge"]);
+  assert.deepEqual(b({}, "bry-guy/pi-web", parseDeployMergeOk("")), ["deploys_on_merge"]);
 });
 
 test("nothing sends when the session moved on, is busy, or the ask was invented", async () => {

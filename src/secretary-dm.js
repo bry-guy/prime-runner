@@ -18,6 +18,12 @@ export const KINDS = new Set(["merge_pr", "resume", "proceed"]);
 
 // Merging to main in these repos can reach production; override with INBOX_DEPLOY_MERGE_OK.
 export const DEPLOY_ON_MERGE = new Set(["infra", "library", "pi-sync", "pi-web", "prime-runner", "switchboard"].map(r => `bry-guy/${r}`));
+export const DEFAULT_DEPLOY_MERGE_OK = ["bry-guy/pi-web", "bry-guy/pi-sync", "bry-guy/prime-runner"];
+
+export function parseDeployMergeOk(raw) {
+  const src = raw === undefined ? DEFAULT_DEPLOY_MERGE_OK.join(",") : String(raw);
+  return new Set(src.split(",").map(s => s.trim()).filter(Boolean));
+}
 
 const ACTION_RULES = [
   ...HARD_ESCALATE_RULES,
