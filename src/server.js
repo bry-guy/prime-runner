@@ -1,9 +1,11 @@
-// Read/control HTTP API for prime-runner.
+// Read/control HTTP API for prime-runner (unified runs + asks/approvals).
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
-import { registerDirectorRoutes } from "./director.js";
 import { renderTemplate } from "./template.js";
 import { resolveConsolidateModel, WORKFLOW_TASK_NAME } from "./workflow.js";
+
+const VALID_ASK_MODES = new Set(["live", "shadow"]);
+const NON_HUMAN_ACTOR_RE = /^(?:agent|prime|bot|worker|system)(?::|$)/i;
 
 function bearerMatches(header, token) {
   const raw = String(header || "");
@@ -13,7 +15,22 @@ function bearerMatches(header, token) {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
-export function createApp({ primes, absurd, store, workspaced, queueName = "primes", token = "", defaultConsolidateModel = null, directorEnabled = false, directorStore = null }) {
+export function isHumanActor(actor) {
+  const s = String(actor || "").trim();
+  if (!s) return false;
+  return !NON_HUMAN_ACTOR_RE.test(s);
+}
+
+export function createApp({
+  primes,
+  absurd,
+  store,
+  workspaced,
+  queueName = "primes",
+  token = "",
+  defaultConsolidateModel = null,
+  onAskDecided = null,
+}) {
   const app = new Hono();
 
   app.get("/healthz", c => c.json({ ok: true }));
@@ -144,30 +161,166 @@ export function createApp({ primes, absurd, store, workspaced, queueName = "prim
     return c.json({ run });
   });
 
-  async function decide(runId, approved, { by = "api", note = "" } = {}) {
+  async function lookupAsk({ askId = null, runId = null }) {
+    if (askId) return { ask: await store.getAsk?.(askId) || null, notFoundError: "ask_not_found" };
+    if (runId && String(runId).startsWith("ask_") && typeof store.getAsk === "function") {
+      return { ask: await store.getAsk(runId), notFoundError: "ask_not_found" };
+    }
     const pending = await store.pendingApproval(runId);
-    if (!pending) return null;
-    await absurd.emitEvent(pending.event_name, { approved, by, note }, queueName);
-    await store.resolveApproval(runId, pending.step_id, {
-      status: approved ? "approved" : "rejected",
-      decidedBy: by,
-      note,
-    });
-    return pending;
+    if (pending) return { ask: pending, notFoundError: "no_pending_approval" };
+    const latest = typeof store.latestApprovalForRun === "function" ? await store.latestApprovalForRun(runId) : null;
+    return { ask: latest, notFoundError: "no_pending_approval" };
   }
 
-  app.post("/v1/runs/:id/approve", async c => {
+  async function decideAsk({ askId = null, runId = null, choice = null, approved = undefined, by = "api", note = "" } = {}) {
+    const { ask, notFoundError } = await lookupAsk({ askId, runId });
+    if (!ask) return { ok: false, status: 404, error: notFoundError };
+    if (ask.status !== "pending") return { ok: false, status: 409, error: "already_decided", ask };
+
+    const kind = ask.kind || (ask.event_name ? "workflow_gate" : "ask");
+    const actor = String(by || "").trim();
+    if (kind === "workflow_gate" && !isHumanActor(actor)) {
+      return { ok: false, status: 403, error: "human_actor_required", message: "Workflow approvals require a human actor." };
+    }
+
+    let resolvedChoice = typeof choice === "string" && choice.trim() ? choice.trim() : null;
+    if (resolvedChoice === null && typeof approved === "boolean") {
+      resolvedChoice = approved ? "approve" : "reject";
+    }
+    if (!resolvedChoice) {
+      return { ok: false, status: 400, error: "choice_required" };
+    }
+    if (kind === "workflow_gate" && resolvedChoice !== "approve" && resolvedChoice !== "reject") {
+      return { ok: false, status: 400, error: "invalid_choice", message: "Workflow approvals only accept approve or reject." };
+    }
+
+    const nextStatus = resolvedChoice === "approve" ? "approved" : resolvedChoice === "reject" ? "rejected" : "resolved";
+    const isApproved = resolvedChoice === "approve";
+    const cleanNote = String(note || "");
+
+    if (kind === "workflow_gate" && ask.event_name) {
+      await absurd.emitEvent(ask.event_name, { approved: isApproved, by: actor, note: cleanNote }, queueName);
+    }
+
+    let updated;
+    if (ask.ask_id && typeof store.resolveAsk === "function") {
+      updated = await store.resolveAsk(ask.ask_id, {
+        status: nextStatus,
+        choice: resolvedChoice,
+        decidedBy: actor || "api",
+        note: cleanNote,
+      });
+    } else {
+      updated = await store.resolveApproval(ask.run_id, ask.step_id, {
+        status: nextStatus,
+        choice: resolvedChoice,
+        decidedBy: actor || "api",
+        note: cleanNote,
+      });
+      if (updated === undefined) {
+        updated = { ...ask, status: nextStatus, choice: resolvedChoice, decided_by: actor || "api", note: cleanNote };
+      }
+    }
+
+    if (!updated) return { ok: false, status: 409, error: "already_decided", ask };
+
+    if (kind === "ask" && typeof onAskDecided === "function") {
+      await Promise.resolve(onAskDecided(updated)).catch(() => {});
+    }
+
+    return { ok: true, status: 200, ask: updated };
+  }
+
+  async function decide(runId, approved, { by = "api", note = "" } = {}) {
+    const res = await decideAsk({ runId, approved: Boolean(approved), by, note });
+    return res.ok ? res.ask : null;
+  }
+
+  app.get("/v1/asks", async c => {
+    const status = c.req.query("status") || "pending";
+    const includeShadow = c.req.query("includeShadow") === "1" || c.req.query("includeShadow") === "true";
+    const asks = await store.listAsks({
+      status,
+      prime: c.req.query("prime") || null,
+      kind: c.req.query("kind") || null,
+      mode: c.req.query("mode") || null,
+      includeShadow,
+      limit: c.req.query("limit") || 50,
+    });
+    return c.json({ asks });
+  });
+
+  app.post("/v1/asks", async c => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
+    const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+    if (!prompt) return c.json({ error: "prompt_required" }, 400);
+    const mode = typeof body.mode === "string" && body.mode.trim() ? body.mode.trim() : "live";
+    if (!VALID_ASK_MODES.has(mode)) return c.json({ error: "invalid_mode" }, 400);
+    if (body.kind && body.kind !== "ask") {
+      return c.json({ error: "invalid_kind", message: "Only kind='ask' can be created via POST /v1/asks." }, 400);
+    }
+    const { ask, created } = await store.createAsk({
+      prime: typeof body.prime === "string" ? body.prime.trim() : "",
+      kind: "ask",
+      mode,
+      subject: typeof body.subject === "string" ? body.subject.trim() : "",
+      prompt,
+      recommendation: typeof body.recommendation === "string" ? body.recommendation.trim() : "",
+      options: Array.isArray(body.options) ? body.options : null,
+      target: body.target && typeof body.target === "object" && !Array.isArray(body.target) ? body.target : {},
+      dedupeKey: typeof body.dedupeKey === "string" ? body.dedupeKey : (typeof body.dedupe_key === "string" ? body.dedupe_key : null),
+    });
+    return c.json({ ok: true, created, ask }, created ? 201 : 200);
+  });
+
+  app.get("/v1/asks/:id", async c => {
+    const ask = await store.getAsk(c.req.param("id"));
+    if (!ask) return c.json({ error: "ask_not_found" }, 404);
+    return c.json({ ask });
+  });
+
+  app.post("/v1/asks/:id/decide", async c => {
     const body = await c.req.json().catch(() => ({}));
-    const pending = await decide(c.req.param("id"), true, { by: body?.by || "ui", note: body?.note || "" });
-    if (!pending) return c.json({ error: "no_pending_approval" }, 404);
-    return c.json({ ok: true, runId: c.req.param("id"), stepId: pending.step_id, decision: "approved" });
+    const res = await decideAsk({
+      askId: c.req.param("id"),
+      choice: body?.choice ?? null,
+      approved: typeof body?.approved === "boolean" ? body.approved : undefined,
+      by: body?.by ?? "cli",
+      note: body?.note || "",
+    });
+    if (!res.ok) return c.json({ error: res.error, ...(res.message ? { message: res.message } : {}) }, res.status);
+    return c.json({ ok: true, ask: res.ask });
+  });
+
+  app.post("/v1/asks/:id/dismiss", async c => {
+    const askId = c.req.param("id");
+    const existing = await store.getAsk(askId);
+    if (!existing) return c.json({ error: "ask_not_found" }, 404);
+    if (existing.status !== "pending") return c.json({ error: "already_decided" }, 409);
+    const body = await c.req.json().catch(() => ({}));
+    const updated = await store.dismissAsk(askId, {
+      decidedBy: body?.by || "cli",
+      note: body?.note || "",
+    });
+    if (!updated) return c.json({ error: "already_decided" }, 409);
+    return c.json({ ok: true, ask: updated });
+  });
+
+  app.post("/v1/runs/:id/approve", async c => {
+    const id = c.req.param("id");
+    const body = await c.req.json().catch(() => ({}));
+    const res = await decideAsk({ runId: id, approved: true, by: body?.by ?? "ui", note: body?.note || "" });
+    if (!res.ok) return c.json({ error: res.error, ...(res.message ? { message: res.message } : {}) }, res.status);
+    return c.json({ ok: true, runId: res.ask.run_id || id, stepId: res.ask.step_id || res.ask.ask_id, askId: res.ask.ask_id, decision: "approved" });
   });
 
   app.post("/v1/runs/:id/reject", async c => {
+    const id = c.req.param("id");
     const body = await c.req.json().catch(() => ({}));
-    const pending = await decide(c.req.param("id"), false, { by: body?.by || "ui", note: body?.note || "" });
-    if (!pending) return c.json({ error: "no_pending_approval" }, 404);
-    return c.json({ ok: true, runId: c.req.param("id"), stepId: pending.step_id, decision: "rejected" });
+    const res = await decideAsk({ runId: id, approved: false, by: body?.by ?? "ui", note: body?.note || "" });
+    if (!res.ok) return c.json({ error: res.error, ...(res.message ? { message: res.message } : {}) }, res.status);
+    return c.json({ ok: true, runId: res.ask.run_id || id, stepId: res.ask.step_id || res.ask.ask_id, askId: res.ask.ask_id, decision: "rejected" });
   });
 
   async function cancelRun(runId) {
@@ -184,11 +337,7 @@ export function createApp({ primes, absurd, store, workspaced, queueName = "prim
     return c.json({ ok: true, runId: run.run_id });
   });
 
-  if (directorEnabled && directorStore) {
-    registerDirectorRoutes(app, { directorStore, decide });
-  }
-
   app.onError((err, c) => c.json({ error: err.code || "internal_error", message: err.message }, err.status || 500));
 
-  return { app, decide, spawnWorkflow, cancelRun };
+  return { app, decide, decideAsk, spawnWorkflow, cancelRun };
 }

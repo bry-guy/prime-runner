@@ -11,6 +11,7 @@ RUN npm ci --omit=dev --ignore-scripts \
 
 COPY sql ./sql
 COPY src ./src
+COPY bin ./bin
 
 USER node
 EXPOSE 3160

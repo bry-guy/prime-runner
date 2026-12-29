@@ -313,15 +313,17 @@ export function createDiscordNotifier({
       const pending = await pendingApprovalForPrime(primeName);
       if (pending) {
         try {
+          const targetId = pending.run_id || pending.ask_id;
           const ok = await onDecision({
-            runId: pending.run_id,
+            runId: targetId,
             approved: replyDecision.approved,
             note: replyDecision.note,
             by: `discord:${ownerUserId}`,
           });
           await react(msg.channel_id, msg.id, ok ? "✅" : "❓");
+          const label = pending.step_id ? `step \`${pending.step_id}\`` : (pending.subject ? `ask **${pending.subject}**` : "ask");
           await sendAsPrime(primeName, ok
-            ? `${replyDecision.approved ? "Approved" : "Rejected"} step \`${pending.step_id}\` (\`${pending.run_id}\`).`
+            ? `${replyDecision.approved ? "Approved" : "Rejected"} ${label} (\`${targetId}\`).`
             : `No pending approval found for \`${pending.run_id}\`.`);
         } catch (err) {
           await sendAsPrime(primeName, `Could not record decision: ${err?.message || err}`).catch(() => {});
