@@ -6,6 +6,7 @@
 
 const API_BASE = "https://discord.com/api/v10";
 const MAX_DISCORD_CHARS = 2000;
+const MAX_REPORT_CHARS = 900;
 const CONTINUED = "(continued)\n";
 const WEBHOOK_NAME = "prime-runner";
 const TYPING_INTERVAL_MS = 8_000;
@@ -59,6 +60,21 @@ function openFence(text) {
     if (/^\s*```/.test(line)) open = open ? null : line.trim();
   }
   return open && open.length <= 20 ? open : open && "```";
+}
+
+/** Truncates proactive Discord reports to a single concise message. */
+export function truncateDiscordReport(text, max = MAX_REPORT_CHARS, { hasUrl = false } = {}) {
+  const cleaned = String(text || "").replace(/\n{3,}/g, "\n\n").trim();
+  if (!cleaned || cleaned.length <= max) return cleaned;
+  const suffix = hasUrl ? "\n… (full report in pi-web)" : "…";
+  const room = Math.max(40, max - suffix.length);
+  const win = cleaned.slice(0, room + 1);
+  let cut = room;
+  for (const sep of ["\n\n", "\n", " "]) {
+    const at = win.lastIndexOf(sep);
+    if (at >= Math.floor(room * 0.6)) { cut = at; break; }
+  }
+  return `${cleaned.slice(0, cut).trimEnd()}${suffix}`;
 }
 
 /** Splits text to Discord's 2000-char limit while preserving fenced code blocks. */
@@ -404,11 +420,13 @@ export function createDiscordNotifier({
     handleMessage,
     async sendReport({ prime, workflow, runId, text }) {
       const url = formatRunUrl({ urlTemplate, publicUrl, prime, runId });
-      const link = url ? `\n<${url}>` : "";
+      const summary = truncateDiscordReport(text, MAX_REPORT_CHARS, { hasUrl: Boolean(url) });
+      if (!summary) return;
       const label = workflow === "__brief__" ? "scheduled check" : workflow === "__follow_up__" ? "follow-up" : workflow;
+      const footer = url ? `*${label}* · <${url}>` : `*${label}* · \`${runId}\``;
       const body = guildId
-        ? `${text}\n*${label}* · \`${runId}\`${link}`
-        : `**[${prime}/${label}]** (\`${runId}\`)\n${text}${link}`;
+        ? `${summary}\n${footer}`
+        : `**[${prime}/${label}]**\n${summary}\n${footer}`;
       await sendAsPrime(prime, body);
     },
     async sendApproval({ prime, workflow, runId, stepId, prompt }) {

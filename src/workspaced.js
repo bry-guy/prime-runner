@@ -135,6 +135,32 @@ export function createWorkspacedClient({
     return { workspace, sessionId, records: [] };
   }
 
+  async function postConversationNote({
+    project,
+    grant,
+    agent,
+    model = null,
+    existingSessionId = null,
+    text,
+    details = undefined,
+  }) {
+    const bodyText = String(text || "").trim();
+    if (!bodyText) return null;
+    const { workspace, sessionId } = await ensureConversation({ project, grant, agent, model, existingSessionId });
+    const encWs = encodeURIComponent(workspace);
+    const encId = encodeURIComponent(sessionId);
+    const res = await req(
+      "POST",
+      `/v1/workspaces/${encWs}/api/sessions/${encId}/note`,
+      { text: bodyText, ...(details && typeof details === "object" ? { details } : {}) },
+      { timeoutMs: 30_000 },
+    );
+    if (res.status >= 300) {
+      throw new Error(`could not post conversation note (${res.body?.error || res.status})`);
+    }
+    return { workspace, sessionId };
+  }
+
   async function sendConversationMessage({
     project,
     grant,
@@ -284,6 +310,7 @@ export function createWorkspacedClient({
     listGrants,
     ensureWorker,
     ensureConversation,
+    postConversationNote,
     sendConversationMessage,
     runAgentTurn,
     runRoleTurn,
