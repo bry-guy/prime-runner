@@ -104,7 +104,10 @@ Templates use `{{ path }}` with `prime.name`, `prime.model`, `input.*`, and `ste
 | `POST /v1/primes/:name/run` | Run the brief now. Optional body: `{ "brief", "input", "dedupe" }`. |
 | `POST /v1/workflows/:prime/:workflow/run` | Start a workflow. Optional body: `{ "input", "dedupe" }`. |
 | `GET /v1/runs?prime=&status=&limit=`, `GET /v1/runs/:id` | Run history. |
-| `POST /v1/runs/:id/approve`, `/reject`, `/cancel` | Decide a pending `ask` step, or cancel a run. |
+| `POST /v1/runs/:id/approve`, `/reject`, `/cancel` | Decide a pending `ask` step (or standalone `ask_*` id), or cancel a run. |
+| `GET /v1/asks?status=&prime=&kind=&mode=&includeShadow=1`, `GET /v1/asks/:id` | List or fetch unified asks (workflow gates and standalone prime asks). |
+| `POST /v1/asks` | Create (or dedupe by `dedupeKey`) a standalone prime ask (`mode: "live" \| "shadow"`). |
+| `POST /v1/asks/:id/decide`, `/dismiss` | Atomically decide or dismiss a pending ask (`409` if already decided). |
 | `GET /v1/primes/:name/memory`, `GET /v1/primes/:name/memory/topics/:slug` | Read the prime's memory through workspaced. |
 | `POST /v1/primes/:name/consolidate` | Consolidate memory now. |
 
@@ -175,6 +178,18 @@ On Kubernetes: `deploy/k8s` is the author's own deployment, applied by Argo CD. 
 - `PRIME_RUNNER_SCHEDULES`, which is `"0"` there; set it to `"1"` to run schedules.
 
 Then set `PI_WEB_PRIME_RUNNER_URL` in pi-web to the Service URL, for example `http://prime-runner.<namespace>.svc.cluster.local:3160`.
+
+## CLI (`bin/inbox.js`)
+
+`bin/inbox.js` joins live `prime-runner` asks/runs, `pi-web` remote sessions, local `switchboard` peers, and read-only `mem.db` manifests into a single terminal triage view:
+
+```bash
+node bin/inbox.js                     # NEEDS YOU + ACTIVE summary
+node bin/inbox.js --all               # include QUIET / PARKED sessions
+node bin/inbox.js snapshot            # bounded (<32 KB) redacted JSON snapshot
+node bin/inbox.js decide <id> approve --note "looks safe"
+node bin/inbox.js reply <peer> "go ahead with option A"
+```
 
 ## License
 

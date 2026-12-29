@@ -6,7 +6,7 @@
   "type": "module",
   "private": true,
   "bin": {
-    "director": "./bin/director.js"
+    "inbox": "./bin/inbox.js"
   },
   "engines": {
     "node": ">=22.18"

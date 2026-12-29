@@ -3,9 +3,8 @@ import { serve } from "@hono/node-server";
 import { Absurd } from "absurd-sdk";
 import pg from "pg";
 import { bootstrapDatabase, createRunStore } from "./db.js";
-import { createDirectorStore } from "./director-store.js";
 import { createDiscordNotifier } from "./discord.js";
-import { drainWorkerFollowUps } from "./follow-ups.js";
+import { drainWorkerFollowUps, FOLLOW_UP_WORKFLOW } from "./follow-ups.js";
 import { createPrimesStore } from "./primes.js";
 import { createScheduler } from "./scheduler.js";
 import { createApp } from "./server.js";
@@ -19,18 +18,16 @@ const queueName = env.ABSURD_QUEUE || "primes";
 const primesDir = env.PRIMES_DIR || "/etc/prime-runner/primes";
 const schedulesEnabled = env.PRIME_RUNNER_SCHEDULES === "1";
 const defaultConsolidateModel = String(env.PRIME_CONSOLIDATE_MODEL || "").trim() || null;
-const directorEnabled = env.PRIME_RUNNER_DIRECTOR === "1";
 
 if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required");
 if (!env.WORKSPACED_URL) throw new Error("WORKSPACED_URL is required");
 
 const pool = new pg.Pool({ connectionString: env.DATABASE_URL, max: 10 });
-await bootstrapDatabase(pool, { queueName, directorEnabled });
+await bootstrapDatabase(pool, { queueName });
 
 const primes = createPrimesStore(primesDir);
 primes.reload();
 const store = createRunStore(pool);
-const directorStore = directorEnabled ? createDirectorStore(pool) : null;
 const workspaced = createWorkspacedClient({
   baseUrl: env.WORKSPACED_URL,
   token: String(env.WORKSPACED_TOKEN || "").trim(),
@@ -55,6 +52,28 @@ async function drainFollowUps({ prime, workspace, depth = 0 }) {
     store,
     spawnWorkflow: spawnWorkflowFn,
     cancelRun: cancelRunFn,
+  });
+}
+
+async function onAskDecided(ask) {
+  if (!ask || ask.kind !== "ask" || ask.mode !== "live" || !ask.prime) return;
+  const prime = primes.get(ask.prime);
+  if (!prime) return;
+  const shouldWake = ask.target?.wakePrime === true || (Boolean(ask.note) && ask.target?.wakeOnNote === true);
+  if (!shouldWake || !spawnWorkflowFn) return;
+  const summary = [
+    `Human decision recorded for ask ${ask.ask_id} (${ask.subject || "untitled"}):`,
+    `Choice: ${ask.choice || ask.status}`,
+    ask.recommendation ? `Original recommendation: ${ask.recommendation}` : null,
+    ask.note ? `Note: ${ask.note}` : null,
+    "Record any durable preference or lesson in your canonical memory inbox.",
+  ].filter(Boolean).join("\n");
+  await spawnWorkflowFn({
+    prime,
+    workflowName: FOLLOW_UP_WORKFLOW,
+    kind: "follow_up",
+    input: { note: summary, delaySeconds: 0, depth: 0 },
+    dedupeKey: `ask-decided:${ask.ask_id}`,
   });
 }
 
@@ -105,8 +124,7 @@ const { app, decide, spawnWorkflow, cancelRun } = createApp({
   queueName,
   token: String(env.PRIME_RUNNER_TOKEN || "").trim(),
   defaultConsolidateModel,
-  directorEnabled,
-  directorStore,
+  onAskDecided,
 });
 decideFn = decide;
 spawnWorkflowFn = spawnWorkflow;
@@ -131,7 +149,7 @@ syncInterval.unref?.();
 notifier.start();
 const worker = await absurd.startWorker({ concurrency: Number(env.ABSURD_CONCURRENCY || 4), claimTimeout: 180 });
 const server = serve({ fetch: app.fetch, port, hostname: host });
-console.log(`prime-runner listening on ${host}:${port} (primes=${Object.keys(primes.all()).length}, schedules=${schedulesEnabled ? "on" : "off"}, director=${directorEnabled ? "on" : "off"}, discord=${notifier.enabled ? (env.DISCORD_GUILD_ID ? "guild" : "dm") : "off"})`);
+console.log(`prime-runner listening on ${host}:${port} (primes=${Object.keys(primes.all()).length}, schedules=${schedulesEnabled ? "on" : "off"}, discord=${notifier.enabled ? (env.DISCORD_GUILD_ID ? "guild" : "dm") : "off"})`);
 
 async function shutdown() {
   clearInterval(syncInterval);

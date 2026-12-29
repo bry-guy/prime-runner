@@ -170,10 +170,23 @@ export async function executeWorkflow(params, ctx, {
         if (!out.ok && step.continueOnError !== true) throw new Error(`role step ${step.id} (${step.role}) failed: ${out.error || "unknown error"}`);
       } else if (step.type === "ask") {
         const prompt = renderTemplate(step.prompt, scope());
+        const subject = step.subject
+          ? renderTemplate(step.subject, scope())
+          : `${prime.name}/${spec.name}:${step.id}`;
+        const recommendation = step.recommendation ? renderTemplate(step.recommendation, scope()) : "";
         const eventName = `approval:${runId}:${step.id}`;
         const timeoutSeconds = parseDurationSeconds(step.timeout, 24 * 3600);
         await ctx.step(`${step.id}:prompt`, async () => {
-          await store?.recordApproval({ runId, stepId: step.id, eventName, prompt });
+          await store?.recordApproval({
+            runId,
+            stepId: step.id,
+            prime: prime.name,
+            eventName,
+            prompt,
+            subject,
+            recommendation,
+            options: Array.isArray(step.options) ? step.options : null,
+          });
           await store?.updateRun(runId, { status: "waiting_approval", steps: stepResults });
           if (notifier) await notifier.sendApproval({ prime: prime.name, workflow: spec.name, runId, stepId: step.id, prompt });
           return { eventName };
