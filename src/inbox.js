@@ -304,13 +304,67 @@ export async function readMemSessions({
     `).all();
     const turnBySession = new Map(latestTurns.map(r => [r.session_id, r]));
 
-    const latestUserTurns = db.prepare(`
-      SELECT session_id, MAX(ts) AS last_user_ts
-        FROM turns
-       WHERE role = 'user'
-       GROUP BY session_id
+    const latestAssistantTurns = db.prepare(`
+      SELECT t.session_id, t.turn_id, t.ts,
+             CASE
+               WHEN length(COALESCE(NULLIF(t.prose_text, ''), t.text)) > 2400
+               THEN substr(COALESCE(NULLIF(t.prose_text, ''), t.text), -2400)
+               ELSE COALESCE(NULLIF(t.prose_text, ''), t.text)
+             END AS tail_text
+        FROM turns t
+        JOIN (
+          SELECT session_id, MAX(seq) AS max_seq
+            FROM turns
+           WHERE role = 'assistant'
+           GROUP BY session_id
+        ) m ON m.session_id = t.session_id AND m.max_seq = t.seq
     `).all();
-    const lastUserBySession = new Map(latestUserTurns.map(r => [r.session_id, r.last_user_ts]));
+    const lastAssistantBySession = new Map(latestAssistantTurns.map(r => [r.session_id, r]));
+
+    const latestUserTurns = db.prepare(`
+      SELECT t.session_id, t.ts AS last_user_ts,
+             CASE
+               WHEN length(COALESCE(NULLIF(t.prose_text, ''), t.text)) > 1200
+               THEN substr(COALESCE(NULLIF(t.prose_text, ''), t.text), -1200)
+               ELSE COALESCE(NULLIF(t.prose_text, ''), t.text)
+             END AS tail_text
+        FROM turns t
+        JOIN (
+          SELECT session_id, MAX(seq) AS max_seq
+            FROM turns
+           WHERE role = 'user'
+           GROUP BY session_id
+        ) m ON m.session_id = t.session_id AND m.max_seq = t.seq
+    `).all();
+    const lastUserBySession = new Map(latestUserTurns.map(r => [r.session_id, r]));
+
+    const keyTurnRows = db.prepare(`
+      SELECT t.session_id, t.turn_id, t.seq, t.role, t.ts,
+             substr(COALESCE(NULLIF(t.prose_text, ''), t.text), 1, 220) AS snippet,
+             group_concat(j.question_id || '=' || printf('%.2f', j.scalar_value), ',') AS signals
+        FROM turns t
+        JOIN judgments j ON j.turn_id = t.turn_id
+       WHERE j.question_id IN ('sets_direction', 'commits_decision', 'needs_input', 'redirects_or_overrules', 'flags_risk')
+         AND j.scalar_value >= 0.65
+         AND t.ts >= ?
+       GROUP BY t.turn_id
+       ORDER BY t.session_id, t.seq DESC
+    `).all(cutoffIso);
+    const keyTurnsBySession = new Map();
+    for (const r of keyTurnRows) {
+      let arr = keyTurnsBySession.get(r.session_id);
+      if (!arr) { arr = []; keyTurnsBySession.set(r.session_id, arr); }
+      if (arr.length < 4) {
+        arr.push({
+          turnId: r.turn_id,
+          role: r.role,
+          ts: r.ts,
+          signals: String(r.signals || "").split(",").filter(Boolean),
+          text: redactText(r.snippet, 180),
+        });
+      }
+    }
+    for (const arr of keyTurnsBySession.values()) arr.reverse();
 
     const latestManifests = db.prepare(`
       SELECT m.session_id, m.manifest_id, m.revision, m.status, m.repo, m.branch, m.created_at, m.contract_json
@@ -332,9 +386,15 @@ export async function readMemSessions({
 
     const sessions = sessionRows.map(s => {
       const turn = turnBySession.get(s.session_id) || null;
+      const lastAssistant = lastAssistantBySession.get(s.session_id) || null;
+      const lastUser = lastUserBySession.get(s.session_id) || null;
       const manifest = manifestBySession.get(s.session_id) || null;
       const contract = manifest ? safeJsonParse(manifest.contract_json, {}) : null;
       const host = normalizeHost(s.origin, localHost);
+      const rawAssistant = lastAssistant?.tail_text ? redactText(lastAssistant.tail_text, 0) : "";
+      const lastAssistantTail = rawAssistant.length > 2000 ? `…${rawAssistant.slice(-1999).trimStart()}` : rawAssistant;
+      const rawUser = lastUser?.tail_text ? redactText(lastUser.tail_text, 0) : "";
+      const lastUserText = rawUser.length > 1000 ? `…${rawUser.slice(-999).trimStart()}` : rawUser;
       return {
         sessionId: s.session_id,
         harness: s.harness,
@@ -344,7 +404,10 @@ export async function readMemSessions({
         worktree: s.worktree || turn?.worktree || s.cwd || "",
         branch: s.branch || manifest?.branch || "",
         updatedAt: s.updated_at,
-        lastUserTs: lastUserBySession.get(s.session_id) || null,
+        lastUserTs: lastUser?.last_user_ts || null,
+        lastUserText,
+        lastAssistantTail,
+        recentKeyTurns: keyTurnsBySession.get(s.session_id) || [],
         latestTurn: turn
           ? {
               turnId: turn.turn_id,
@@ -363,6 +426,7 @@ export async function readMemSessions({
               goal: redactText(contract?.goal || "", 160),
               summary: redactText(contract?.summary || "", 220),
               waitingOn: redactText(contract?.waiting_on || contract?.waitingOn || "", 180),
+              decisions: Array.isArray(contract?.decisions) ? contract.decisions.slice(-4).map(d => redactText(d, 140)) : [],
             }
           : null,
       };
