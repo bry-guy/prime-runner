@@ -185,7 +185,7 @@ export function defaultSwitchboardSocket() {
   return uid === undefined ? "" : `/tmp/cc-socks-${uid}/bridge.sock`;
 }
 
-export async function switchboardRequest({ socketPath = defaultSwitchboardSocket(), op, args = {}, timeoutMs = 4000 } = {}) {
+export async function switchboardRequest({ socketPath = defaultSwitchboardSocket(), op, args = {}, timeoutMs = 4000, as = "" } = {}) {
   if (!socketPath || !existsSync(socketPath)) {
     return { ok: false, error: "switchboard_socket_missing", result: null };
   }
@@ -205,11 +205,11 @@ export async function switchboardRequest({ socketPath = defaultSwitchboardSocket
     const rand = randomBytes(4).toString("hex");
     const register = {
       op: "register",
-      preferredName: `pi:inbox-${rand}`,
+      preferredName: as ? `pi:${as}` : `pi:inbox-${rand}`,
       name: `pi:inbox-${rand}`,
       sessionKey: createHash("sha256").update(`inbox:${process.pid}:${rand}`).digest("hex"),
       remote: true,
-      displayName: "inbox",
+      displayName: as || "inbox",
     };
     let buffer = "";
     let settled = false;
@@ -264,8 +264,8 @@ export async function listSwitchboardPeers({ socketPath = defaultSwitchboardSock
   };
 }
 
-export async function sendSwitchboardDM({ socketPath = defaultSwitchboardSocket(), to, text, timeoutMs = 6000 } = {}) {
-  return await switchboardRequest({ socketPath, op: "send", args: { to, text }, timeoutMs });
+export async function sendSwitchboardDM({ socketPath = defaultSwitchboardSocket(), to, text, timeoutMs = 6000, as = "" } = {}) {
+  return await switchboardRequest({ socketPath, op: "send", args: { to, text }, timeoutMs, as });
 }
 
 export async function readMemSessions({
