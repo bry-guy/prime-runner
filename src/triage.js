@@ -17,7 +17,7 @@ export const DEFAULT_DISMISSED_PATH = path.join(os.homedir(), ".local", "state",
 const UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 const SECRETARY_NAME_RE = /(?:^|[:/])secretary(?:$|[-\s])/i;
 
-const HARD_ESCALATE_RULES = [
+export const HARD_ESCALATE_RULES = [
   ["codeowners", /\bCODEOWNERS\b/i],
   ["protected_path", /(?:^|[\s`"'(])\/?(?:deploy|agents|primes|\.github)\//i],
   ["infra_admin", /\b(?:infra-k3s-admin|kubectl\s+(?:apply|delete|patch|rollout)|mise\s+run\s+selfhost:[^\s]*:apply|terraform\s+(?:apply|destroy))\b/i],
@@ -216,11 +216,14 @@ export function selectTriageCandidates({
 
 export function markTriaged({ state, candidates, nowMs = Date.now() }) {
   if (!state.seen) state.seen = {};
-  if (!state.dailyRuns) state.dailyRuns = {};
   for (const c of candidates) {
     if (!c.sessionId) continue;
     state.seen[c.sessionId] = { key: c.stateKey, at: new Date(nowMs).toISOString() };
   }
+}
+
+export function countTriageRun({ state, nowMs = Date.now() }) {
+  if (!state.dailyRuns) state.dailyRuns = {};
   const day = utcDateKey(nowMs);
   state.dailyRuns[day] = Number(state.dailyRuns[day] || 0) + 1;
   // Prune old daily counters (>7 days)
@@ -263,8 +266,7 @@ export function buildTriageBatchPayload({
         text: redactText(t.text, 160),
       })),
     } : {}),
-    hardEscalate: c.hardEscalate,
-    ...(c.hardEscalateReasons.length ? { hardEscalateReasons: c.hardEscalateReasons } : {}),
+    ...(c.hardEscalateReasons.length ? { sensitiveTopicsMentioned: c.hardEscalateReasons } : {}),
   });
 
   for (const [tailLimit, userLimit, keyLimit] of [
