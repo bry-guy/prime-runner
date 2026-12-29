@@ -3,17 +3,12 @@
 // Usage:
 //   inbox [--all] [--since 72h] [--json]
 //   inbox snapshot [--since 72h]
-//   inbox triage [--prime secretary] [--mode shadow] [--dry-run] [--force] [--max 5] [--min-idle 3m] [--json]
-//   inbox triage --mode live [--no-send]
-//   inbox handled [--since 24h]
-//   inbox dm [on|off|status]
+//   inbox triage [--prime secretary] [--mode live|shadow] [--dry-run] [--force] [--max 5] [--min-idle 3m] [--json]
 //   inbox herdr-sync [--dry-run] [--ttl-ms 120000]
 //   inbox decide <ask_id_or_run_id> <approve|reject|choice> [--note "..."] [--by cli]
 //   inbox dismiss <ask_id> [--note "..."] [--by cli]
 //   inbox reply <peer> "<text>"
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import path from "node:path";
 import {
   buildBoundedSnapshot,
   buildInbox,
@@ -40,28 +35,12 @@ import {
   loadTriageState,
   markTriaged,
   parseMinIdleMs,
-  recordAutoDM,
   saveJsonFile,
   selectTriageCandidates,
   triggerSecretaryTriage,
 } from "../src/triage.js";
-import {
-  acquireLock,
-  appendReceipt,
-  DEFAULT_DM_OFF_PATH,
-  DEFAULT_LOCK_PATH,
-  DEFAULT_MAX_DAILY_DMS,
-  DEFAULT_RECEIPTS_PATH,
-  fetchLiveSession,
-  gateDecision,
-  parseDecisions,
-  parseDeployMergeOk,
-  quotaResetAt,
-  readReceipts,
-  waitForRun,
-} from "../src/secretary-dm.js";
 
-const BOOL_FLAGS = new Set(["--all", "--json", "--help", "-h", "--dry-run", "--force", "--no-send"]);
+const BOOL_FLAGS = new Set(["--all", "--json", "--help", "-h", "--dry-run", "--force"]);
 
 function parseArgs(argv) {
   const positional = [];
@@ -84,11 +63,8 @@ function usage() {
     "Usage:",
     "  inbox [--all] [--since 72h] [--json]            Show unified needs-you / active triage inbox",
     "  inbox snapshot [--since 72h]                    Emit bounded (<32 KB) redacted JSON snapshot",
-    "  inbox triage [--prime secretary] [--mode shadow] [--dry-run] [--force] [--max 5] [--min-idle 3m]",
-    "                                                  Filter & send changed sessions to secretary/triage",
-    "  inbox triage --mode live [--no-send]            Same, then DM sessions whose routine asks pass every check",
-    "  inbox handled [--since 24h]                     What secretary sent, and what it wanted to send but was blocked",
-    "  inbox dm [on|off|status]                        Kill switch for secretary DMs",
+    "  inbox triage [--prime secretary] [--mode live|shadow] [--dry-run] [--force] [--max 5] [--min-idle 3m]",
+    "                                                  Filter & send changed sessions to a prime's triage workflow",
     "  inbox herdr-sync [--dry-run] [--ttl-ms 120000]  Stamp custom:secretary esc token on matching Herdr panes",
     "  inbox decide <id> <approve|reject|choice> [--note '...'] [--by cli]",
     "  inbox dismiss <ask_id> [--note '...'] [--by cli]",
@@ -100,8 +76,6 @@ function usage() {
     "  SWITCHBOARD_SOCKET                              Local switchboard Unix socket",
     "  MEM_DB                                          Read-only mem.db path (default: ~/.local/share/mem/mem.db)",
     "  INBOX_STATE_FILE                                Dedupe/daily-cap state JSON path",
-    "  INBOX_MAX_DAILY_DMS                             Daily secretary DM ceiling (default: 20)",
-    "  INBOX_DEPLOY_MERGE_OK                           Comma-separated owner/repo list whose merges may deploy without Bryan (default: bry-guy/pi-web,bry-guy/pi-sync,bry-guy/prime-runner)",
     "  INBOX_MAX_DAILY_RUNS                            Daily triage run ceiling (default: 40)",
   ].join("\n"));
 }
@@ -143,86 +117,10 @@ async function loadAllSources({ env, sinceMs }) {
   };
 }
 
-function dmPaths(env) {
-  return {
-    receipts: env.INBOX_RECEIPTS_FILE || DEFAULT_RECEIPTS_PATH,
-    off: env.INBOX_DM_OFF_FILE || DEFAULT_DM_OFF_PATH,
-    lock: env.INBOX_LOCK_FILE || DEFAULT_LOCK_PATH,
-  };
-}
-
-async function applyDecision({ env, flags, state, statePath, decision, candidate }) {
-  const paths = dmPaths(env);
-  const base = {
-    at: new Date().toISOString(),
-    sessionId: decision.sessionId,
-    peer: candidate?.peer || null,
-    kind: decision.kind || null,
-    quote: String(decision.quote || "").slice(0, 300),
-    reason: String(decision.reason || "").slice(0, 300),
-  };
-  let gate;
-  try {
-    const live = candidate ? await fetchLiveSession({ sessionId: candidate.sessionId, piWebUrl: env.PI_WEB_URL ?? undefined }) : null;
-    gate = await gateDecision({
-      decision,
-      candidate,
-      live,
-      state,
-      maxDailyDms: Number(env.INBOX_MAX_DAILY_DMS || DEFAULT_MAX_DAILY_DMS),
-      deployOk: parseDeployMergeOk(env.INBOX_DEPLOY_MERGE_OK),
-    });
-  } catch (err) {
-    gate = { send: false, reasons: [`check_failed: ${err?.message || err}`.slice(0, 200)] };
-  }
-  let receipt;
-  if (!gate.send) receipt = { ...base, status: "blocked", reasons: gate.reasons };
-  else if (flags["no-send"]) receipt = { ...base, status: "would_send", text: gate.text };
-  else if (existsSync(paths.off)) receipt = { ...base, status: "blocked", reasons: ["dms_off"] };
-  else {
-    // Recorded before sending: a crash may lose a DM but can never repeat one.
-    recordAutoDM({ state, sessionId: candidate.sessionId, turnId: gate.turnId });
-    saveJsonFile(statePath, state);
-    const sent = await sendSwitchboardDM({ socketPath: env.SWITCHBOARD_SOCKET || defaultSwitchboardSocket(), to: candidate.peer, text: gate.text, as: "secretary" });
-    receipt = { ...base, status: sent.ok ? "sent" : "send_failed", text: gate.text, ...(sent.ok ? { delivery: sent.result } : { reasons: [sent.error] }) };
-  }
-  if (!flags["no-send"]) appendReceipt(paths.receipts, receipt);
-  return receipt;
-}
-
 async function handleTriage({ env, flags }) {
-  const mode = flags.mode || "shadow";
+  const mode = flags.mode || "live";
   if (!["shadow", "live"].includes(mode)) throw new Error("--mode must be shadow or live");
-  if (flags["dry-run"]) return await runTriage({ env, flags, mode });
-  const paths = dmPaths(env);
-  if (mode === "live" && !flags["no-send"] && existsSync(paths.off)) {
-    console.log("triage: skipped (secretary DMs are off; `inbox dm on` to resume)");
-    return;
-  }
-  const release = acquireLock(paths.lock);
-  if (!release) {
-    console.log("triage: skipped (another run is in progress)");
-    return;
-  }
-  try {
-    await runTriage({ env, flags, mode });
-  } finally {
-    release();
-  }
-}
-
-/** Quota notices need no model: skip them until the reset, then nudge. */
-function splitQuota(selection, memSessions, nowMs = Date.now()) {
-  const mem = new Map(memSessions.map(m => [m.sessionId, m]));
-  const ready = [];
-  const rest = [];
-  for (const c of selection.candidates) {
-    const turn = mem.get(c.sessionId)?.latestTurn;
-    const resetAt = turn?.role === "assistant" ? quotaResetAt(c.lastAssistantTail, Date.parse(turn.ts)) : null;
-    if (resetAt === null) rest.push(c);
-    else if (resetAt <= nowMs) ready.push(c);
-  }
-  return { ready, rest };
+  await runTriage({ env, flags, mode });
 }
 
 async function runTriage({ env, flags, mode }) {
@@ -257,24 +155,6 @@ async function runTriage({ env, flags, mode }) {
       skippedSeen: selection.skippedCount,
     };
     console.log(flags.json ? JSON.stringify(out, null, 2) : `triage: skipped (${selection.skippedReason}; runsToday=${selection.runsToday}/${selection.maxDailyRuns}, unchanged=${selection.skippedCount})`);
-    return;
-  }
-
-  const receipts = [];
-  const quota = splitQuota(selection, memSessions);
-  selection.candidates = quota.rest;
-  if (mode === "live" && !dryRun) {
-    for (const c of quota.ready) {
-      const decision = { sessionId: c.sessionId, action: "reply", kind: "resume", confidence: "high", quote: c.lastAssistantTail, reason: "quota has reset" };
-      receipts.push(await applyDecision({ env, flags, state, statePath, decision, candidate: c }));
-    }
-    if (!flags["no-send"]) {
-      markTriaged({ state, candidates: quota.ready });
-      saveJsonFile(statePath, state);
-    }
-  }
-  if (selection.candidates.length === 0) {
-    console.log(JSON.stringify({ ok: true, triggered: false, reason: "quota_only", quotaReady: quota.ready.length, receipts }, null, 2));
     return;
   }
 
@@ -331,17 +211,7 @@ async function runTriage({ env, flags, mode }) {
   }
 
   countTriageRun({ state });
-  saveJsonFile(statePath, state);
-  if (mode === "live") {
-    // Marked seen only after the reply parses, so a failed run retries within the daily cap.
-    const reply = await waitForRun({ runId: res.body.runId, prime, piWebUrl: env.PI_WEB_URL ?? undefined });
-    const bySession = new Map(selection.candidates.map(c => [c.sessionId, c]));
-    for (const decision of parseDecisions(reply)) {
-      if (decision.action !== "reply") continue;
-      receipts.push(await applyDecision({ env, flags, state, statePath, decision, candidate: bySession.get(decision.sessionId) }));
-    }
-  }
-  if (!flags["no-send"]) markTriaged({ state, candidates: selection.candidates });
+  markTriaged({ state, candidates: selection.candidates });
   saveJsonFile(statePath, state);
   const out = {
     ok: true,
@@ -351,7 +221,6 @@ async function runTriage({ env, flags, mode }) {
     candidates: selection.candidates.length,
     payloadBytes,
     run: res.body,
-    ...(mode === "live" ? { receipts } : {}),
   };
   console.log(JSON.stringify(out, null, 2));
 }
@@ -431,24 +300,6 @@ async function main() {
 
   if (cmd === "triage") {
     await handleTriage({ env, flags });
-    return;
-  }
-
-  if (cmd === "handled") {
-    const rows = readReceipts(dmPaths(env).receipts, Date.now() - parseSinceMs(flags.since, 24 * 3_600_000));
-    if (flags.json) console.log(JSON.stringify(rows, null, 2));
-    else if (!rows.length) console.log("secretary: nothing sent or blocked");
-    else for (const r of rows) console.log(`${r.at.slice(0, 16)}Z ${r.status.toUpperCase()} ${r.peer || r.sessionId} ${r.kind}: "${r.quote.slice(0, 100)}"${r.reasons ? ` [${r.reasons.join(", ")}]` : ""}`);
-    return;
-  }
-
-  if (cmd === "dm") {
-    const { off } = dmPaths(env);
-    if (positional[1] === "off") {
-      mkdirSync(path.dirname(off), { recursive: true });
-      writeFileSync(off, `${new Date().toISOString()}\n`);
-    } else if (positional[1] === "on") rmSync(off, { force: true });
-    console.log(`secretary DMs: ${existsSync(off) ? "off" : "on"}`);
     return;
   }
 
