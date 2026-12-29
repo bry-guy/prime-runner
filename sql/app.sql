@@ -67,8 +67,6 @@ UPDATE prime_runner_approvals a
 ALTER TABLE prime_runner_approvals
   ALTER COLUMN ask_id SET DEFAULT ('ask_' || substr(md5(random()::text || clock_timestamp()::text), 1, 16)),
   ALTER COLUMN ask_id SET NOT NULL,
-  ALTER COLUMN run_id DROP NOT NULL,
-  ALTER COLUMN step_id DROP NOT NULL,
   ALTER COLUMN event_name SET DEFAULT '';
 
 DO $$
@@ -92,6 +90,11 @@ BEGIN
     ALTER TABLE prime_runner_approvals ADD PRIMARY KEY (ask_id);
   END IF;
 END $$;
+
+-- After the key swap: Postgres refuses this while the old (run_id, step_id) primary key exists.
+ALTER TABLE prime_runner_approvals
+  ALTER COLUMN run_id DROP NOT NULL,
+  ALTER COLUMN step_id DROP NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS prime_runner_approvals_run_step_idx
   ON prime_runner_approvals (run_id, step_id);
