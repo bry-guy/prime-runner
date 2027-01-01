@@ -166,7 +166,7 @@ docker run --rm -p 3160:3160 \
   ghcr.io/bry-guy/prime-runner:latest
 ```
 
-Tags: `latest` follows `main`, and `sha-<full commit sha>` marks each published commit.
+Tags: `latest` follows `main`, and `sha-<full commit sha>` marks each published commit. The Kubernetes Deployment pins a published digest. To roll out a build, update the image tag and digest in `deploy/k8s/deployment.yaml` together; publishing `latest` alone does not change the running version.
 
 On Kubernetes: `deploy/k8s` is the author's own deployment, applied by Argo CD. Use it as a starting point. To run it yourself, change:
 
