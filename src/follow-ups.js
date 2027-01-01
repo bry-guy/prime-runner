@@ -37,7 +37,7 @@ export async function drainWorkerFollowUps({
   cancelRun,
   now = Date.now,
 }) {
-  const fetched = await workspaced.getFollowUps(workspace);
+  const fetched = await workspaced.getFollowUps(workspace, { prime: prime.name });
   if (!fetched || fetched.unavailable) {
     return { drained: 0, scheduled: [], cancelled: [], refused: [] };
   }
@@ -132,6 +132,6 @@ export async function drainWorkerFollowUps({
     .map(item => ({ id: item.runId, due: item.due, note: item.note }))
     .sort((a, b) => Date.parse(a.due) - Date.parse(b.due));
 
-  await workspaced.ackFollowUps(workspace, { ids, pending, refused });
+  await workspaced.ackFollowUps(workspace, { ids, pending, refused }, { prime: prime.name });
   return { drained: ids.length, scheduled, cancelled, refused };
 }
