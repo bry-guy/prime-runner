@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: prime-runner
-          image: ghcr.io/bry-guy/prime-runner:latest
+          image: ghcr.io/bry-guy/prime-runner:sha-5decdbc01a418775c7880258886e634255d1175a@sha256:60f0383454e5bd7147aeb5c39cd03e6e35e3ef20f396aff9dda3a256b7082aee
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
