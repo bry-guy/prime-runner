@@ -71,6 +71,14 @@ function buildPrime(folderName, { primeYamlText, briefText = "", workflowFiles =
     const parsed = parseWorkflowSpec(YAML.parse(text), file.replace(/\.(?:ya?ml)$/i, ""));
     workflows[parsed.name] = parsed;
   }
+  const scheduleWorkflow = typeof raw.schedule_workflow === "string" && raw.schedule_workflow.trim()
+    ? raw.schedule_workflow.trim()
+    : typeof raw.scheduleWorkflow === "string" && raw.scheduleWorkflow.trim()
+      ? raw.scheduleWorkflow.trim()
+      : null;
+  if (scheduleWorkflow && !workflows[scheduleWorkflow]) {
+    throw new Error(`${name}: schedule_workflow "${scheduleWorkflow}" not found in workflows`);
+  }
   return {
     name,
     displayName: typeof raw.displayName === "string" && raw.displayName.trim() ? raw.displayName.trim() : null,
@@ -83,6 +91,7 @@ function buildPrime(folderName, { primeYamlText, briefText = "", workflowFiles =
         ? raw.consolidateModel.trim()
         : null,
     schedule: typeof raw.schedule === "string" && raw.schedule.trim() ? raw.schedule.trim() : null,
+    scheduleWorkflow,
     timeZone: typeof raw.timeZone === "string" && raw.timeZone.trim() ? raw.timeZone.trim() : "UTC",
     grant: typeof raw.grantName === "string" && raw.grantName.trim() ? raw.grantName.trim() : name,
     memory: raw.memory ?? raw.grant?.memory ?? true,
