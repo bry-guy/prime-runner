@@ -550,6 +550,58 @@ test("server bearer auth guards /v1/* while leaving /healthz open", async () => 
   assert.equal((await app.request("/v1/primes", { headers: { authorization: "Bearer secret-token-123" } })).status, 200);
 });
 
+test("scoped commentTriggerToken only allows POST /v1/workflows/:prime/handle-comment/run", async () => {
+  const wf = { name: "handle-comment", description: "Handle inline comment", dedupe: "comment-{{ input.comment_id }}", steps: [] };
+  const techWriter = {
+    name: "tech-writer",
+    description: "Tech Writer",
+    model: "tier/main",
+    memory: true,
+    roles: [],
+    brief: "",
+    workflows: { "handle-comment": wf, "sync-docs": { name: "sync-docs", description: "", dedupe: null, steps: [] } },
+  };
+  const primes = {
+    all: () => ({ "tech-writer": techWriter }),
+    get: name => (name === "tech-writer" ? techWriter : null),
+    error: () => null,
+  };
+  const store = makeMemoryStore();
+  const absurd = {
+    async spawn() { return { taskID: "t_comment_1", created: true }; },
+    async cancelTask() {},
+  };
+  const { app } = createApp({
+    primes,
+    absurd,
+    store,
+    workspaced: {},
+    token: "master-secret",
+    commentTriggerToken: "comment-scoped-secret",
+  });
+
+  const scopedHdr = { authorization: "Bearer comment-scoped-secret", "content-type": "application/json" };
+  const masterHdr = { authorization: "Bearer master-secret", "content-type": "application/json" };
+
+  // Allowed: POST /v1/workflows/:prime/handle-comment/run
+  const okRes = await app.request("/v1/workflows/tech-writer/handle-comment/run", {
+    method: "POST",
+    headers: scopedHdr,
+    body: JSON.stringify({ input: { comment_id: 42, host: "docs.bry-guy.net", path: "/private/index.md" } }),
+  });
+  assert.equal(okRes.status, 202);
+
+  // Forbidden: other workflows, direct prime runs, asks/decisions, and GET endpoints
+  assert.equal((await app.request("/v1/workflows/tech-writer/sync-docs/run", { method: "POST", headers: scopedHdr, body: "{}" })).status, 403);
+  assert.equal((await app.request("/v1/primes/tech-writer/run", { method: "POST", headers: scopedHdr, body: "{}" })).status, 403);
+  assert.equal((await app.request("/v1/asks/ask-1/decide", { method: "POST", headers: scopedHdr, body: JSON.stringify({ approved: true }) })).status, 403);
+  assert.equal((await app.request("/v1/primes", { headers: scopedHdr })).status, 403);
+
+  // Bad token still gets 401; master token keeps full access
+  assert.equal((await app.request("/v1/workflows/tech-writer/handle-comment/run", { method: "POST", headers: { authorization: "Bearer nope" } })).status, 401);
+  assert.equal((await app.request("/v1/primes", { headers: masterHdr })).status, 200);
+});
+
 test("built-in __follow_up__ workflow sleeps, runs agent with followUpDepth, drains follow-ups, reports, and consolidates", async () => {
   const events = [];
   const primes = {

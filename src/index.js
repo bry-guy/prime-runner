@@ -123,6 +123,7 @@ const { app, decide, spawnWorkflow, cancelRun } = createApp({
   workspaced,
   queueName,
   token: String(env.PRIME_RUNNER_TOKEN || "").trim(),
+  commentTriggerToken: String(env.PRIME_RUNNER_COMMENT_TRIGGER_TOKEN || "").trim(),
   defaultConsolidateModel,
   onAskDecided,
 });
