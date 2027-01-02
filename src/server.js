@@ -6,6 +6,7 @@ import { resolveConsolidateModel, WORKFLOW_TASK_NAME } from "./workflow.js";
 
 const VALID_ASK_MODES = new Set(["live", "shadow"]);
 const NON_HUMAN_ACTOR_RE = /^(?:agent|prime|bot|worker|system)(?::|$)/i;
+const COMMENT_TRIGGER_PATH_RE = /^\/v1\/workflows\/[^/]+\/handle-comment\/run$/;
 
 function bearerMatches(header, token) {
   const raw = String(header || "");
@@ -28,16 +29,31 @@ export function createApp({
   workspaced,
   queueName = "primes",
   token = "",
+  commentTriggerToken = "",
   defaultConsolidateModel = null,
   onAskDecided = null,
 }) {
   const app = new Hono();
 
   app.get("/healthz", c => c.json({ ok: true }));
-  if (token) {
+  if (token || commentTriggerToken) {
     app.use("/v1/*", async (c, next) => {
-      if (!bearerMatches(c.req.header("authorization"), token)) return c.json({ error: "unauthorized" }, 401);
-      await next();
+      const auth = c.req.header("authorization");
+      if (token && bearerMatches(auth, token)) {
+        await next();
+        return;
+      }
+      if (commentTriggerToken && bearerMatches(auth, commentTriggerToken)) {
+        if (c.req.method === "POST" && COMMENT_TRIGGER_PATH_RE.test(c.req.path)) {
+          await next();
+          return;
+        }
+        return c.json(
+          { error: "forbidden", detail: "token is scoped to POST /v1/workflows/:prime/handle-comment/run" },
+          403,
+        );
+      }
+      return c.json({ error: "unauthorized" }, 401);
     });
   }
 
