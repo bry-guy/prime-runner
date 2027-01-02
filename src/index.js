@@ -133,10 +133,10 @@ cancelRunFn = cancelRun;
 const scheduler = createScheduler({
   primes,
   enabled: schedulesEnabled,
-  triggerBrief: async (primeName, { dedupeKey }) => {
+  triggerBrief: async (primeName, { dedupeKey, workflow }) => {
     const prime = primes.get(primeName);
     if (!prime) return;
-    await spawnWorkflow({ prime, workflowName: "__brief__", kind: "schedule", dedupeKey });
+    await spawnWorkflow({ prime, workflowName: workflow || prime.scheduleWorkflow || "__brief__", kind: "schedule", dedupeKey });
   },
 });
 scheduler.sync();

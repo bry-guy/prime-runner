@@ -112,7 +112,7 @@ export async function executeWorkflow(params, ctx, {
   if (!spec) throw new Error(`unknown workflow ${primeName}/${workflowName}`);
 
   const stepResults = {};
-  const scope = () => ({ prime: { name: prime.name, model: prime.model }, input, steps: stepResults });
+  const scope = () => ({ prime: { name: prime.name, model: prime.model, brief: prime.brief }, input, steps: stepResults });
 
   async function postToConversation({ workflow, text, runSessionId = null }) {
     if (typeof workspaced?.postConversationNote !== "function") return null;
